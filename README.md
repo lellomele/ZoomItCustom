@@ -6,7 +6,7 @@ Portable screen magnification and annotation for Windows presentations. This edi
 
 ## Getting started
 
-Extract the [portable ZIP](https://github.com/lellomele/ZoomItCustom/releases/latest) and keep both executables together. Launch **ZoomItCustom.exe** for everyday use. For automatic restart after an app crash, launch **ZoomItCustomSupervisor.exe** instead. It starts the app and tries to recover the last completed drawing in paused mode. An unfinished stroke and undo history are lost. Use the tray menu to close both or configure startup at sign-in.
+Extract the [portable ZIP](https://github.com/lellomele/ZoomItCustom/releases/latest) and keep both executables together. Launch **ZoomItCustom.exe** for everyday use. For automatic restart after an app crash, launch **ZoomItCustomSupervisor.exe** instead. It starts the app and tries to recover the last completed drawing in paused mode. An unfinished stroke and the undo/redo history are lost. Use the tray menu to close both or configure startup at sign-in.
 
 ## Default shortcuts
 
@@ -21,7 +21,7 @@ Extract the [portable ZIP](https://github.com/lellomele/ZoomItCustom/releases/la
 
 Change shortcuts in the tray options. In Draw, right-click to pause, left-click to resume or right-click again to exit. On the whiteboard, Esc ends Draw and clears its annotations.
 
-Ctrl+Z undoes one visible drawing action at a time, including a background fill. Empty clicks use no undo steps. Small annotations leave room for a longer history than large edits. Press E to clear the drawing and its undo history.
+Ctrl+Z undoes one visible drawing action at a time, including a background fill. Ctrl+Y restores the actions you undid, in order. A new visible edit clears the redo steps. Empty clicks and pen colour changes keep them available. Small annotations leave room for more steps. Press E to clear the drawing and its history.
 
 ## Recovery and requirements
 

@@ -2711,22 +2711,24 @@ LRESULT APIENTRY MainWndProcImpl(
         InvalidateRect(hWnd, nullptr, FALSE);
         return true;
     };
-    const auto undoDrawingEdit = [&]() {
-        if (g_Tracing || !drawHistory.Count()) return false;
+    enum class HistoryCommand { Undo, Redo };
+    const auto applyDrawingHistory = [&](HistoryCommand command) {
+        if (g_Tracing || captureOperationDepth || g_SelectionActive || g_bSaveInProgress) return;
+        const bool redo = command == HistoryCommand::Redo;
+        const auto available = redo ? drawHistory.RedoCount() : drawHistory.Count();
+        if (!available) return;
         if (g_Drawing) RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
-        const auto result = drawHistory.Undo(hdcScreenCompat);
+        const auto result = redo ? drawHistory.Redo(hdcScreenCompat) : drawHistory.Undo(hdcScreenCompat);
         if (result == zoomit::DrawHistory::Result::CanvasLost) {
             recovery::client.Serious(L"Ripristino tela Draw", ERROR_GEN_FAILURE);
             resetToIdle();
-            return false;
+            return;
         }
         if (result == zoomit::DrawHistory::Result::Failed)
             recovery::client.Serious(L"Ripristino cronologia Draw", ERROR_GEN_FAILURE);
         if (g_Drawing) paintDrawingCursor();
         InvalidateRect(hWnd, nullptr, FALSE);
-        if (result != zoomit::DrawHistory::Result::Changed) return false;
-        canvasDirty = true;
-        return true;
+        if (result == zoomit::DrawHistory::Result::Changed) canvasDirty = true;
     };
     const auto applyStrokeSegment = [&](POINT from, POINT to) {
         if (from.x == to.x && from.y == to.y) return true;
@@ -3796,7 +3798,7 @@ LRESULT APIENTRY MainWndProcImpl(
             g_PenInverted = penInverted;
             if (g_PenInverted) {
                 if (g_Tracing) cancelDrawingStroke();
-                else undoDrawingEdit();
+                else applyDrawingHistory(HistoryCommand::Undo);
             }
         } else if( g_PenDown && !penInverted) {
 
@@ -3943,9 +3945,15 @@ LRESULT APIENTRY MainWndProcImpl(
 
         
         switch (wParam) { 
+        case 'Y':
+            if ((g_Drawing || drawingSuspended) && (GetKeyState(VK_CONTROL) & 0x8000) &&
+                !(GetKeyState(VK_SHIFT) & 0x8000)) {
+                applyDrawingHistory(HistoryCommand::Redo);
+                break;
+            }
+            [[fallthrough]];
         case 'R':
         case 'B':
-        case 'Y':
         case 'O':
         case 'G':
         case 'X':
@@ -4020,7 +4028,7 @@ LRESULT APIENTRY MainWndProcImpl(
 
         case 'Z':
             if ((GetKeyState(VK_CONTROL) & 0x8000) && g_HaveDrawn && !g_Tracing)
-                undoDrawingEdit();
+                applyDrawingHistory(HistoryCommand::Undo);
             break;
 
         case VK_SPACE:

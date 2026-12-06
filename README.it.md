@@ -6,7 +6,7 @@ Strumento portatile per ingrandire e annotare lo schermo durante lezioni e prese
 
 ## Primo avvio
 
-Estrai lo [ZIP portatile](https://github.com/lellomele/ZoomItCustom/releases/latest) e tieni insieme i due eseguibili. Avvia **ZoomItCustom.exe** per l’uso normale. Se desideri il riavvio automatico dopo un crash, avvia **ZoomItCustomSupervisor.exe**. Il Supervisor apre l’app e prova a recuperare l’ultimo disegno completato, in pausa. Il tratto in corso e la cronologia di Annulla vanno persi. Dal menu vicino all’orologio puoi chiudere entrambi o configurare l’avvio automatico all’accesso.
+Estrai lo [ZIP portatile](https://github.com/lellomele/ZoomItCustom/releases/latest) e tieni insieme i due eseguibili. Avvia **ZoomItCustom.exe** per l’uso normale. Se desideri il riavvio automatico dopo un crash, avvia **ZoomItCustomSupervisor.exe**. Il Supervisor apre l’app e prova a recuperare l’ultimo disegno completato, in pausa. Il tratto in corso e la cronologia di Annulla e Ripeti vanno persi. Dal menu vicino all’orologio puoi chiudere entrambi o configurare l’avvio automatico all’accesso.
 
 ## Scorciatoie predefinite
 
@@ -21,7 +21,7 @@ Estrai lo [ZIP portatile](https://github.com/lellomele/ZoomItCustom/releases/lat
 
 Le scorciatoie sono configurabili dalle opzioni. In Draw, il clic destro sospende il disegno. Il clic sinistro riprende, un secondo clic destro termina. Sulla lavagna, Esc termina Draw e cancella le annotazioni.
 
-Ctrl+Z annulla un gesto visibile alla volta, compreso il riempimento dello sfondo. I clic a vuoto non occupano posti nella cronologia. Le annotazioni piccole lasciano spazio per più annullamenti. Premi E per cancellare il disegno e la sua cronologia.
+Ctrl+Z annulla un gesto visibile alla volta, compreso il riempimento dello sfondo. Ctrl+Y ripristina in ordine i gesti annullati. Una nuova modifica visibile azzera i passi di Ripeti. I clic a vuoto e i cambi di colore li conservano. Le annotazioni piccole lasciano spazio per più passi. Premi E per cancellare il disegno e la sua cronologia.
 
 ## Recupero e requisiti
 

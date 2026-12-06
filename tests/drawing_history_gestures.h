@@ -37,6 +37,12 @@ void PressUndo() {
     controlDown=false;
 }
 
+void PressRedo() {
+    controlDown = true;
+    SendMessage(g_hWndMain, WM_KEYDOWN, 'Y', 1);
+    controlDown = false;
+}
+
 #include "drawing_history_effect_gestures.h"
 
 void CheckHistoryGestures() {
@@ -103,21 +109,33 @@ void CheckHistoryGestures() {
             Require(checksum()==states.back(),"Clicks without motion leave the canvas unchanged");
         }
         SendMessage(g_hWndMain,WM_KEYDOWN,'K',0);
-        Require(checksum()!=states.back() && GetPixel(canvas,screen.cx-20,screen.cy-20)==RGB(0,0,0),"Fill complete canvas");
+        const auto blackFrame = checksum();
+        Require(blackFrame != states.back() && GetPixel(canvas,screen.cx-20,screen.cy-20) == RGB(0,0,0),
+                "Fill complete canvas");
         SendMessage(g_hWndMain,WM_KEYDOWN,'K',0); // Already black: no history entry.
         PressUndo();
         Require(checksum()==states.back() && GetPixel(canvas,screen.cx-20,screen.cy-20)==RGB(255,255,255),"Undo the fill in one step");
-        while (states.size()>1) {
-            states.pop_back();
+        for (size_t i = states.size() - 1; i > 0; --i) {
             PressUndo();
-            Require(checksum()==states.back(),"Each Ctrl+Z must undo one visible gesture in reverse order");
+            Require(checksum() == states[i-1], "Each Ctrl+Z undoes one visible gesture in reverse order");
         }
-        MakeUndoGesture(UndoTool::Pen,{130,140},true);
+        for (size_t i = 1; i < states.size(); ++i) {
+            PressRedo();
+            Require(checksum() == states[i], "Each Ctrl+Y restores one visible gesture in original order");
+        }
+        PressRedo();
+        Require(checksum() == blackFrame && GetPixel(canvas,screen.cx-20,screen.cy-20) == RGB(0,0,0),
+                "Redo restores the full fill, including areas outside previous annotations");
+        PressUndo();
+        Require(checksum() == states.back(), "Undo works again after redoing the background fill");
         SendMessage(g_hWndMain,WM_KEYDOWN,'E',0);
         PressUndo();
-        Require(checksum()==states.front(),"Erase discards the previous drawing and its history");
-        CheckDrawingHistoryEffects(canvas,checksum);
+        Require(checksum() == states.front(), "Erase clears undo");
+        PressRedo();
+        Require(checksum() == states.front() && GetPixel(canvas,screen.cx-20,screen.cy-20) == RGB(255,255,255),
+                "Erase restores the original frame and clears both directions of history");
+        CheckDrawingHistoryEffects(canvas);
         std::cout << screen.cx << 'x' << screen.cy << ": 48 gestures retained " << retained
-                  << " bytes; crossing stroke, 5 empty clicks, repeated fill and erase passed.\n";
+                  << " bytes; undo/redo of 48 gestures, effects, branches, fill and erase passed.\n";
     }
 }

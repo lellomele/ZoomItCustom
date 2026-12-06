@@ -1,10 +1,10 @@
 #pragma once
 #include "RuntimeSafety.h"
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <list>
 #include <utility>
 #include <vector>
@@ -31,9 +31,32 @@ private:
         RECT box{};
         std::vector<BYTE> pixels;
     };
+    // The highlighter uses the oldest of a small window of logical gestures.
+    // A bit denotes a visible gesture; a zero represents a click or an identical
+    // fill. The most recent gesture is in the least significant bit.
+    struct HighlightWindow {
+        std::uint32_t changed{};
+        unsigned count{};
+
+        void Append(bool visible, unsigned limit) noexcept {
+            changed = (changed << 1) | static_cast<unsigned>(visible);
+            count = (std::min)(count + 1, limit);
+        }
+
+        void UndoGesture() noexcept {
+            while (count) {
+                const bool visible = (changed & 1u) != 0;
+                changed >>= 1;
+                --count;
+                if (visible)
+                    break;
+            }
+        }
+    };
     struct Step {
         std::vector<SavedPatch> patches;
         size_t bytes{};
+        HighlightWindow redoReference{};
     };
     struct Dib {
         HDC dc{};
@@ -92,11 +115,11 @@ private:
                    GdiFlush();
         }
     };
-    std::list<Step> history_; // oldest first
-    size_t bytes_{}, referenceCount_{}, referenceLimit_{};
-    // The highlighter sampled the oldest of up to 32 full snapshots. Empty
-    // actions advance that visual reference without acquiring an actual Undo.
-    std::array<bool, 32> referenceSteps_{};
+    // Each gesture is in exactly one list. The next Undo / Redo is at the back.
+    std::list<Step> history_, redo_;
+    size_t bytes_{}; // shared by both lists
+    HighlightWindow reference_{};
+    unsigned referenceLimit_{};
     int width_{}, height_{}, columns_{};
     HDC canvas_{};
     std::vector<BYTE> touched_;
@@ -111,15 +134,19 @@ private:
                         (std::min)(p.box.right, clip.right), (std::min)(p.box.bottom, clip.bottom)};
         if (area.left >= area.right || area.top >= area.bottom)
             return true;
-        const int w = p.box.right - p.box.left, h = p.box.bottom - p.box.top;
-        BITMAPINFO info{};
-        info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, P::Depth, BI_RGB};
-        const int dx = area.left - origin.x, dy = area.top - origin.y;
-        // StretchDIBits measures its source Y from the lower edge even for
-        // a top-down DIB when copying a subrectangle.
-        const int sx = area.left - p.box.left, sy = p.box.bottom - area.bottom;
+        const int w = p.box.right - p.box.left;
         const int sw = area.right - area.left, sh = area.bottom - area.top;
-        const int lines = StretchDIBits(dest, dx, dy, sw, sh, sx, sy, sw, sh, p.pixels.data(), &info,
+        // Present only the requested scan lines as a top-down DIB. This keeps
+        // the native stride intact and avoids a vertical source crop, which
+        // StretchDIBits handles differently on its optimized GDI paths.
+        const int stride = ((w * P::Depth + 31) / 32) * 4;
+        const auto* rows = reinterpret_cast<const BYTE*>(p.pixels.data()) +
+                           static_cast<size_t>(area.top - p.box.top) * stride;
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -sh, 1, P::Depth, BI_RGB};
+        const int dx = area.left - origin.x, dy = area.top - origin.y;
+        const int sx = area.left - p.box.left;
+        const int lines = StretchDIBits(dest, dx, dy, sw, sh, sx, 0, sw, sh, rows, &info,
                                         DIB_RGB_COLORS, SRCCOPY);
         return lines != 0 && lines != GDI_ERROR;
     }
@@ -130,6 +157,23 @@ private:
         for (int y = 0; y < height; ++y)
             std::memcpy(&patch.pixels[static_cast<size_t>(y) * width], data + static_cast<size_t>(y) * stride,
                         width * sizeof(DWORD));
+        return patch;
+    }
+    static SavedPatch SaveRgb(RECT box, const DWORD* data, int sourceStride) {
+        const int width = box.right - box.left, height = box.bottom - box.top;
+        const int stride = (width * 3 + 3) & ~3;
+        SavedPatch patch{box, {}};
+        patch.pixels.resize(static_cast<size_t>(stride) * height);
+        for (int y = 0; y < height; ++y) {
+            const DWORD* source = data + static_cast<size_t>(y) * sourceStride;
+            BYTE* target = patch.pixels.data() + static_cast<size_t>(y) * stride;
+            for (int x = 0; x < width; ++x) {
+                const DWORD pixel = *source++;
+                *target++ = static_cast<BYTE>(pixel);
+                *target++ = static_cast<BYTE>(pixel >> 8);
+                *target++ = static_cast<BYTE>(pixel >> 16);
+            }
+        }
         return patch;
     }
     void End() noexcept {
@@ -164,23 +208,8 @@ private:
         if (!right)
             return;
         RECT changed{box.left + left, box.top + top, box.left + right, box.top + bottom};
-        const int stride = ((right - left) * 3 + 3) & ~3;
-        const size_t payload = static_cast<size_t>(stride) * (bottom - top);
-        const size_t cost = payload + 2 * sizeof(void*); // payload and allocation bookkeeping
-        SavedPatch patch{changed, {}};
-        patch.pixels.resize(payload);
-        for (int y = top; y < bottom; ++y) {
-            const DWORD* source = before + static_cast<size_t>(y) * oldStride + left;
-            BYTE* target = patch.pixels.data() + static_cast<size_t>(y - top) * stride;
-            for (int x = left; x < right; ++x) {
-                const DWORD pixel = *source++;
-                *target++ = static_cast<BYTE>(pixel);
-                *target++ = static_cast<BYTE>(pixel >> 8);
-                *target++ = static_cast<BYTE>(pixel >> 16);
-            }
-        }
-        step.patches.push_back(std::move(patch));
-        step.bytes += cost;
+        step.patches.push_back(SaveRgb(changed, before + static_cast<size_t>(top) * oldStride + left, oldStride));
+        step.bytes += step.patches.back().pixels.capacity() + 2 * sizeof(void*);
     }
     RECT Tile(int x, int y) const noexcept {
         return {x * Side, y * Side, (std::min)(width_, (x + 1) * Side), (std::min)(height_, (y + 1) * Side)};
@@ -188,15 +217,6 @@ private:
     RECT Bounds() const noexcept {
         return {0, 0, width_, height_};
     }
-    void RememberReference(bool changed) noexcept {
-        if (referenceCount_ == referenceLimit_) {
-            for (size_t i = 1; i < referenceCount_; ++i)
-                referenceSteps_[i - 1] = referenceSteps_[i];
-            --referenceCount_;
-        }
-        referenceSteps_[referenceCount_++] = changed;
-    }
-
 public:
     bool Active() const noexcept {
         return canvas_ != nullptr;
@@ -204,13 +224,18 @@ public:
     size_t Count() const noexcept {
         return history_.size();
     }
+    size_t RedoCount() const noexcept {
+        return redo_.size();
+    }
     size_t Bytes() const noexcept {
         return bytes_;
     }
     void Clear() noexcept {
         End();
         history_.clear();
-        bytes_ = referenceCount_ = referenceLimit_ = 0;
+        redo_.clear();
+        bytes_ = referenceLimit_ = 0;
+        reference_ = {};
         width_ = height_ = columns_ = 0;
         scratch_.Reset();
         std::vector<BYTE>().swap(touched_);
@@ -232,8 +257,7 @@ public:
         height_ = height;
         columns_ = cols;
         canvas_ = canvas;
-        referenceLimit_ =
-            std::clamp<size_t>(Budget / (size_t(width) * height * 4), 1, referenceSteps_.size());
+        referenceLimit_ = static_cast<unsigned>(std::clamp<size_t>(Budget / (size_t(width) * height * 4), 1, 32));
         return true;
     }
     bool Touch(RECT dirty) noexcept {
@@ -296,20 +320,23 @@ public:
                 }
             }
             if (step.patches.empty()) {
-                RememberReference(false);
+                reference_.Append(false, referenceLimit_);
                 End();
                 return Result::Unchanged;
             }
             step.bytes += step.patches.capacity() * sizeof(SavedPatch);
             history_.push_back(std::move(step)); // last allocation before evicting any history
             bytes_ += history_.back().bytes;
+            for (const Step& abandoned : redo_)
+                bytes_ -= abandoned.bytes;
+            redo_.clear();
             // The desktop may exceed 64 MiB. As in earlier releases, retain
             // one complete action if it alone needs more than the normal limit.
             while (bytes_ > Budget && history_.size() > 1) {
                 bytes_ -= history_.front().bytes;
                 history_.pop_front();
             }
-            RememberReference(true);
+            reference_.Append(true, referenceLimit_);
             End();
             return Result::Changed;
         } catch (...) {
@@ -332,24 +359,28 @@ public:
         End();
         return touched ? Result::Changed : Result::Unchanged;
     }
-    Result Undo(HDC cleanCanvas) noexcept {
+private:
+    enum class Direction { Undo, Redo };
+
+    Result Transfer(HDC cleanCanvas, Direction direction) noexcept {
         if (Active() || !cleanCanvas)
             return Result::Failed;
-        if (history_.empty())
+        auto& source = direction == Direction::Undo ? history_ : redo_;
+        if (source.empty())
             return Result::Unchanged;
-        const auto& step = history_.back();
-        // Prepare the opposite direction before changing a single pixel. If a
-        // device or drawing call fails mid-Undo, restore the original canvas and
-        // leave its history entry available for a retry.
-        std::vector<Patch> rollback;
+        auto entry = std::prev(source.end());
+        auto& step = *entry;
+        // These pixels serve both as the rollback on failure and as the other
+        // direction on success. Complete every allocation before the first write.
+        std::vector<SavedPatch> inverse;
         try {
-            rollback.reserve(step.patches.size());
+            inverse.reserve(step.patches.size());
             if (!scratch_.Ensure(cleanCanvas, Side, Side))
                 return Result::Failed;
             for (const SavedPatch& p : step.patches) {
                 if (!scratch_.Read(cleanCanvas, p.box))
                     return Result::Failed;
-                rollback.push_back(CopyPatch(p.box, scratch_.pixels, Side));
+                inverse.push_back(SaveRgb(p.box, scratch_.pixels, Side));
             }
         } catch (...) {
             return Result::Failed;
@@ -373,21 +404,37 @@ public:
             bool restored = true;
             for (size_t i = 0; i < affected; ++i) {
                 if (!runtime::Permit(runtime::Api::Graphics) ||
-                    !Write(cleanCanvas, {}, rollback[i], rollback[i].box))
+                    !Write(cleanCanvas, {}, inverse[i], inverse[i].box))
                     restored = false;
             }
             return GdiFlush() && restored ? Result::Failed : Result::CanvasLost;
         }
-        bytes_ -= step.bytes;
-        history_.pop_back();
-        while (referenceCount_ && !referenceSteps_[--referenceCount_]) {
+        // Patches in both directions have identical dimensions, format and
+        // allocation size. Keep the node and its patch table; only swap pixels.
+        for (size_t i = 0; i < step.patches.size(); ++i)
+            step.patches[i].pixels.swap(inverse[i].pixels);
+        if (direction == Direction::Undo) {
+            step.redoReference = reference_;
+            reference_.UndoGesture();
+            redo_.splice(redo_.end(), history_, entry);
+        } else {
+            reference_ = step.redoReference;
+            history_.splice(history_.end(), redo_, entry);
         }
         return Result::Changed;
+    }
+
+public:
+    Result Undo(HDC cleanCanvas) noexcept {
+        return Transfer(cleanCanvas, Direction::Undo);
+    }
+    Result Redo(HDC cleanCanvas) noexcept {
+        return Transfer(cleanCanvas, Direction::Redo);
     }
     bool CopyHighlightReference(HDC dest, RECT area, HDC current, HDC savedBackground) const noexcept {
         if (!dest || !current)
             return false;
-        const HDC initial = Active() || referenceCount_ ? current : savedBackground;
+        const HDC initial = Active() || reference_.count ? current : savedBackground;
         if (!initial || !BitBlt(dest, 0, 0, area.right - area.left, area.bottom - area.top, initial,
                                 area.left, area.top, SRCCOPY))
             return false;
@@ -401,11 +448,12 @@ public:
                 if (!Write(dest, origin, p, area))
                     return false;
         // The ongoing gesture already occupies the newest logical slot.
-        const size_t first = Active() && referenceCount_ == referenceLimit_ ? 1 : 0;
+        unsigned depth = reference_.count;
+        if (Active() && depth == referenceLimit_)
+            --depth;
         size_t previous = 0;
-        for (size_t i = first; i < referenceCount_; ++i)
-            if (referenceSteps_[i])
-                ++previous;
+        for (unsigned i = 0; i < depth; ++i)
+            previous += (reference_.changed >> i) & 1u;
         for (auto entry = history_.rbegin(); previous && entry != history_.rend(); ++entry, --previous)
             for (const SavedPatch& p : entry->patches)
                 if (!Write(dest, origin, p, area))

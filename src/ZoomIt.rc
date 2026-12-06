@@ -199,7 +199,7 @@ BEGIN
     LTEXT           "Shapes",IDC_SHAPES,7,137,23,8
     LTEXT           "Hold Shift for a line, Ctrl for a rectangle, Tab for an ellipse, or Shift+Ctrl for an arrow.",IDC_STATIC,19,147,233,16
     LTEXT           "Screen",IDC_SCREEN,7,168,22,8
-    LTEXT           "Ctrl+Z: undo. E: erase. W / K: white / black background. Ctrl+C / Ctrl+S: copy / save. Ctrl+Shift+C / Ctrl+Shift+S: copy / save a region.",IDC_STATIC,19,178,233,24
+    LTEXT           "Ctrl+Z undoes, Ctrl+Y redoes, E clears. W / K: white / black background. Ctrl+C / Ctrl+S: copy / save. Ctrl+Shift+C / Ctrl+Shift+S: copy / save a region.",IDC_STATIC,19,178,233,29
     CONTROL         "",IDC_DRAW_HOTKEY,"msctls_hotkey32",WS_BORDER | WS_TABSTOP,96,213,80,12
     LTEXT           "Draw:",IDC_STATIC,7,215,84,10
     LTEXT           "LiveDraw:",IDC_STATIC,7,230,84,10

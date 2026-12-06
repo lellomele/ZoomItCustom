@@ -44,6 +44,24 @@ inline bool ValidViewport(RECT source,RECT monitor,float factor) noexcept {
         source.left>=monitor.left && source.top>=monitor.top && source.right<=monitor.right && source.bottom<=monitor.bottom;
 }
 
+// Keep the viewport still in its central region and follow the pointer near either edge.
+inline LONG PanAxisCenter(LONG first, LONG last, LONG pointer, LONG monitorFirst, LONG monitorLast, int regions) noexcept {
+    const int64_t extent = int64_t(last) - first;
+    const int64_t band = extent / regions;
+    const int64_t offset = int64_t(pointer) - first;
+    const int64_t farEdge = band * (regions - 1);
+    const int64_t delta = offset < band ? offset - band : offset > farEdge ? offset - farEdge : 0;
+    int64_t next = int64_t(first) + delta;
+    if (next < monitorFirst) next = monitorFirst;
+    if (next > int64_t(monitorLast) - extent) next = int64_t(monitorLast) - extent;
+    return static_cast<LONG>(next + extent / 2);
+}
+
+// InvalidateRect interprets a null HWND as a request to redraw every window.
+inline BOOL InvalidateMagnifier(HWND child, decltype(&InvalidateRect) invalidate = InvalidateRect) noexcept {
+    return child && invalidate(child, nullptr, TRUE);
+}
+
 // Fresh IDs prevent a queued WM_TIMER from targeting a later session or a rearmed role.
 // Access is confined to the owning UI thread; no extra thread or polling is required.
 inline UINT_PTR nextTimerId=0x4000;

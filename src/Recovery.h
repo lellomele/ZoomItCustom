@@ -70,6 +70,7 @@ class Client {
     HANDLE map_{},canvasMap_{},faultEvent_{},faultAck_{};
     Shared* shared_{}; BYTE* pixels_{};
     Diagnostics diagnostic_{}; SystemState system_{}; State pending_{};
+    void CloseConnection() noexcept;
     bool CanvasValid(const State&)const noexcept;
     bool recovering_{},attached_{},safe_{},writing_{};
     DWORD stateSequence_{},canvasSequence_{},canvasSerial_{};
@@ -94,6 +95,7 @@ public:
     SystemState& System()noexcept {return shared_?shared_->system:system_;}
     void SetSession(uint64_t session)noexcept;
     void Commit(State,HDC canvas=nullptr,HDC cursorPatch=nullptr,const RECT* cursorRect=nullptr,bool copyCanvas=false)noexcept;
+    void CommitLiveViewport(const RECT& monitor,const RECT& source,POINT pointer,float factor) noexcept;
     bool RestoreCanvas(const State&,HDC)noexcept;
 #if defined(ZOOMIT_RECOVERY_TESTING) || defined(ZOOMIT_TESTING)
     void FailNext(TestFailure failure)noexcept {testFailure_=failure;}

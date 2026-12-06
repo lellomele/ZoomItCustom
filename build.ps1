@@ -12,9 +12,10 @@ foreach($line in $environment){
  if(($line -match '^([^=]+)=(.*)$') -and $seen.Add($matches[1])){[Environment]::SetEnvironmentVariable($matches[1],$matches[2],'Process')}
 }
 $cmake=Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+$compiler=(Get-Command cl.exe -ErrorAction Stop).Source
 $linker=(Get-Command link.exe -ErrorAction Stop).Source
 $ninja=Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
-& $cmake -S $PSScriptRoot -B (Join-Path $PSScriptRoot "build-$Configuration") -G Ninja "-DCMAKE_BUILD_TYPE=$Configuration" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DCMAKE_LINKER=$linker" "-DCMAKE_MAKE_PROGRAM=$ninja"
+& $cmake -S $PSScriptRoot -B (Join-Path $PSScriptRoot "build-$Configuration") -G Ninja "-DCMAKE_BUILD_TYPE=$Configuration" "-DCMAKE_C_COMPILER=$compiler" "-DCMAKE_CXX_COMPILER=$compiler" "-DCMAKE_LINKER=$linker" "-DCMAKE_MAKE_PROGRAM=$ninja"
 if($LASTEXITCODE -ne 0){throw 'Configurazione fallita.'}
 & $cmake --build (Join-Path $PSScriptRoot "build-$Configuration")
 if($LASTEXITCODE -ne 0){throw 'Compilazione fallita.'}

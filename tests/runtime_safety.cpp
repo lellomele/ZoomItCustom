@@ -34,6 +34,23 @@ int main() {
                 Require(!runtime::ValidViewport(monitor,monitor,invalid),"Reject invalid zoom factors independently of valid geometry");++geometryCases;
             }
         }
+        const RECT view{-14, -8, 2, 8};
+        Require(runtime::PanAxisCenter(view.left,view.right,6,-100,100,8)==0 &&
+                runtime::PanAxisCenter(view.top,view.bottom,0,-100,100,8)==0,
+                "Pan to center (0,0) from (-6,0) without displacing the stationary axis");
+        Require(runtime::PanAxisCenter(-8,8,7,-100,100,8)==1 &&
+                runtime::PanAxisCenter(-8,8,-7,-100,100,8)==-1,
+                "Pan in both directions across zero");
+        Require(runtime::PanAxisCenter(-100,-84,LONG_MIN,-100,100,8)==-92 &&
+                runtime::PanAxisCenter(84,100,LONG_MAX,-100,100,8)==92,
+                "Clamp at monitor edges even with a distant pointer");
+        geometryCases+=3;
+        static unsigned invalidations = 0;
+        auto observeInvalidate = [](HWND, const RECT*, BOOL) -> BOOL { ++invalidations; return TRUE; };
+        Require(!runtime::InvalidateMagnifier(nullptr,observeInvalidate) && invalidations==0,
+                "A fullscreen session without a child must never invalidate the desktop");
+        Require(runtime::InvalidateMagnifier(reinterpret_cast<HWND>(1),observeInvalidate) && invalidations==1,
+                "A windowed magnifier must still refresh");
         runtime::Clear();runtime::FailAt(runtime::Api::Graphics,2);
         Require(runtime::Permit(runtime::Api::Graphics) && !runtime::Permit(runtime::Api::Graphics) && runtime::Permit(runtime::Api::Graphics),"A numbered failure must affect exactly the requested call");
         Require(runtime::Calls(runtime::Api::Graphics)==3,"Numbered failure evidence counts real attempts");faultCases+=2;

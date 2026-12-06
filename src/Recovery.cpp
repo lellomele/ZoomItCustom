@@ -121,7 +121,8 @@ bool WriteReport(const Diagnostics& diagnostic,const Crash* crash,HANDLE process
     wchar_t text[4096]{},errorText[512]{};
     if(!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,nullptr,diagnostic.error,0,errorText,512,nullptr))
         StringCchCopyW(errorText,512,L"Descrizione non disponibile");
-    constexpr const wchar_t* modes[]{L"Desktop",L"Zoom",L"LiveZoom",L"Draw",L"LiveDraw",L"Draw su LiveZoom congelato",L"Break"};
+    constexpr const wchar_t* modes[]{L"Desktop",L"Zoom",L"LiveZoom",L"Draw",L"LiveDraw",L"Draw su LiveZoom congelato",L"Break",L"Lavagna",L"Draw su lavagna"};
+    static_assert(_countof(modes) == static_cast<DWORD>(Mode::WhiteboardDraw) + 1);
     const DWORD mode=static_cast<DWORD>(diagnostic.mode);
     const wchar_t* modeName=mode<_countof(modes)?modes[mode]:L"Stato sconosciuto";
     StringCchPrintfW(text,4096,L"ZoomIt Custom " TEXT(FILE_VERSION_STRING) L"\r\n"
@@ -177,10 +178,14 @@ void RestoreSystem(SystemState& state) noexcept {
     }SetCursor(LoadCursorW(nullptr,IDC_ARROW));
 }
 static LONG WINAPI OnFault(EXCEPTION_POINTERS* pointers){return client.Fault(pointers);}
-Client::~Client(){
+void Client::CloseConnection() noexcept {
     if(pixels_)UnmapViewOfFile(pixels_);if(shared_)UnmapViewOfFile(shared_);
     for(HANDLE h:{map_,canvasMap_,faultEvent_,faultAck_})if(h)CloseHandle(h);
+    pixels_=nullptr;shared_=nullptr;
+    map_=canvasMap_=faultEvent_=faultAck_=nullptr;
+    attached_=false;
 }
+Client::~Client(){CloseConnection();}
 bool Client::Initialize(const wchar_t* commandLine) noexcept {
     diagnostic_.process=GetCurrentProcessId();diagnostic_.thread=GetCurrentThreadId();
     DWORD stack=64*1024;SetThreadStackGuarantee(&stack);SetUnhandledExceptionFilter(OnFault);
@@ -226,7 +231,14 @@ bool Client::Initialize(const wchar_t* commandLine) noexcept {
         }
     }
     if(args)LocalFree(args);
-    if(!valid){Serious(L"Connessione al supervisore",ERROR_INVALID_DATA);return false;}return true;
+    if(!valid){
+        // A mapped object may belong to another protocol version. Never publish
+        // the attachment error or later state into an unverified layout.
+        CloseConnection();
+        Serious(L"Connessione al supervisore",ERROR_INVALID_DATA);
+        return false;
+    }
+    return true;
 }
 bool Client::TakeRecovery(State& state)noexcept{
     if(!recovering_||safe_||!ValidState(pending_))return false;
@@ -253,7 +265,11 @@ bool Client::TakeRecovery(State& state)noexcept{
 void Client::FinishRecovery()noexcept{recovering_=false;pending_={};if(shared_)InterlockedExchange(&shared_->ready,1);}
 void Client::Note(UINT message,WPARAM wordParam)noexcept{
     diagnostic_.message=message;diagnostic_.wordParam=wordParam;diagnostic_.thread=GetCurrentThreadId();
-    if(shared_)shared_->diagnostic=diagnostic_;
+    if(shared_){
+        shared_->diagnostic.message=message;
+        shared_->diagnostic.wordParam=wordParam;
+        shared_->diagnostic.thread=diagnostic_.thread;
+    }
 }
 void Client::Serious(const wchar_t* operation,DWORD error)noexcept{
     if(writing_)return;writing_=true;diagnostic_.error=error;diagnostic_.process=GetCurrentProcessId();StringCchCopyW(diagnostic_.operation,128,operation);
@@ -309,7 +325,10 @@ void Client::PrepareRecoveryForTest()noexcept{
 #endif
 void Client::Commit(State state,HDC canvas,HDC cursorPatch,const RECT* cursorRect,bool copyCanvas)noexcept{
     diagnostic_.mode=state.mode;diagnostic_.zoom=state.zoom;
-    if(shared_)shared_->diagnostic=diagnostic_;
+    if(shared_){
+        shared_->diagnostic.mode=state.mode;
+        shared_->diagnostic.zoom=state.zoom;
+    }
     if(!attached_||recovering_)return;
     if(previousMode_==Mode::Idle&&state.mode!=Mode::Idle)checkpointFailures_=0;
     previousMode_=state.mode;
@@ -400,6 +419,19 @@ void Client::Commit(State state,HDC canvas,HDC cursorPatch,const RECT* cursorRec
 #endif
 }
 #undef RECOVERY_FAIL
+void Client::CommitLiveViewport(const RECT& monitor,const RECT& source,POINT pointer,float factor) noexcept {
+    if(!attached_ || recovering_ || previousMode_!=Mode::LiveZoom || !stateSequence_)return;
+    const State& current=shared_->states[stateSequence_%2];
+    if(current.sequence!=stateSequence_ || current.mode!=Mode::LiveZoom || !current.liveActive)return;
+    if(current.liveZoom==factor && EqualRect(&current.monitor,&monitor) && EqualRect(&current.source,&source))return;
+
+    // The main window owns mode transitions. Only advance a committed live
+    // session; never replace a frozen drawing or a checkpoint being restored.
+    State next=current;
+    next.monitor=monitor;next.source=source;next.view=pointer;
+    next.zoom=next.liveZoom=factor;
+    Commit(next);
+}
 bool Client::CanvasValid(const State& state)const noexcept{
     if(!attached_||!state.canvasSequence||!ValidState(state))return false;
     const auto info=shared_->canvases[state.canvasSlot].image;

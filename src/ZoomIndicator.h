@@ -8,6 +8,20 @@
 #include <cwchar>
 
 namespace zoomit {
+// The lens can sit below its own label. A foreign visible popup still needs to
+// be overtaken on this frame. Bound the walk if windows change order mid-tick.
+inline void KeepLiveWindowOnTop(HWND window, HWND allowedAbove = nullptr) noexcept {
+    if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) {
+        HWND above = GetWindow(window, GW_HWNDPREV);
+        for (unsigned inspected = 0; above && inspected < 8; ++inspected) {
+            if (above != allowedAbove && IsWindowVisible(above)) break;
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+        if (!above) return;
+    }
+    SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+}
+
 // A small, non-activating overlay. No full-screen bitmap, worker or idle timer.
 class ZoomIndicator {
     HWND window_{};
@@ -143,7 +157,7 @@ public:
         return ERROR_SUCCESS;
     }
     void KeepOnTop() noexcept {
-        if(Visible())SetWindowPos(window_,HWND_TOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+        if(Visible())KeepLiveWindowOnTop(window_);
     }
     void Hide(bool beforeCapture=false) noexcept {
         if(window_){KillTimer(window_,1);ShowWindow(window_,SW_HIDE);}

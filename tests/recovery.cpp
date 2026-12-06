@@ -7,6 +7,7 @@
 #include <iostream>
 #include <chrono>
 #include <stdexcept>
+#include <string>
 #include <cstring>
 #include <limits>
 namespace fs=std::filesystem;
@@ -30,24 +31,7 @@ struct NativeProcess {
     }
 };
 void Require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
-struct MapFixture {
-    HANDLE map{},canvas{};recovery::Shared* shared{};BYTE* pixels{};HANDLE fault{},ack{};wchar_t token[40]{};
-    MapFixture(){try{
-        GUID guid{};Require(SUCCEEDED(CoCreateGuid(&guid)),"GUID");wchar_t text[40];StringFromGUID2(guid,text,40);
-        memcpy(token,text+1,36*sizeof(wchar_t));token[36]=0;wchar_t name[160];
-        recovery::ObjectName(name,160,token,L"control");map=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(recovery::Shared),name);
-        shared=static_cast<recovery::Shared*>(MapViewOfFile(map,FILE_MAP_ALL_ACCESS,0,0,sizeof(recovery::Shared)));
-        recovery::ObjectName(name,160,token,L"canvas");canvas=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE|SEC_RESERVE,0,recovery::CanvasCapacity*2,name);
-        pixels=static_cast<BYTE*>(MapViewOfFile(canvas,FILE_MAP_ALL_ACCESS,0,0,recovery::CanvasCapacity*2));
-        recovery::ObjectName(name,160,token,L"fault");fault=CreateEventW(nullptr,TRUE,FALSE,name);
-        recovery::ObjectName(name,160,token,L"ack");ack=CreateEventW(nullptr,TRUE,FALSE,name);
-        Require(shared&&pixels&&fault&&ack,"Shared mappings and events");
-        *shared={};shared->magic=recovery::ProtocolMagic;shared->version=recovery::ProtocolVersion;shared->supervisor=GetCurrentProcessId();
-    }
-    catch(...){Cleanup();throw;}}
-    void Cleanup(){if(shared)UnmapViewOfFile(shared);if(pixels)UnmapViewOfFile(pixels);for(HANDLE h:{map,canvas,fault,ack})if(h)CloseHandle(h);shared=nullptr;pixels=nullptr;map=canvas=fault=ack=nullptr;}
-    ~MapFixture(){Cleanup();}
-};
+#include "recovery_map_fixture.h"
 struct Bitmap {
     HDC dc{};HBITMAP image{};HGDIOBJ old{};
     Bitmap(int width,int height){try{
@@ -135,11 +119,35 @@ int main(int argc,char** argv){
         const DWORD beforeGdi=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
         double fullHdMs{},ultraHdMs{},metadataMs{};uint64_t copiedBytes{};
         {
+            const auto folder=root/L"rejected-connection";fs::create_directories(folder);
+            Environment failureLogs(L"ZOOMIT_TEST_LOG_DIRECTORY",folder.c_str());
+            MapFixture fixture;recovery::Client client;
+            ++fixture.shared->version;
+            fixture.shared->diagnostic.process=0x12345678;
+            unsigned char before[sizeof(recovery::Shared)];
+            memcpy(before,fixture.shared,sizeof(before));
+            Require(!client.Initialize(fixture.token)&&!client.Supervised(),"Reject an incompatible supervisor");
+            client.Note(WM_DISPLAYCHANGE,32);
+            client.Commit({});
+            client.FinishRecovery();
+            Require(memcmp(before,fixture.shared,sizeof(before))==0,"A rejected mapping must never receive diagnostic or readiness writes");
+            Require(Reports(folder,L".txt")==1,"Report a rejected connection locally");
+        }
+        {
             MapFixture fixture;recovery::Client client;Require(client.Initialize(fixture.token),"Attach checkpoint client");
             Bitmap source(64,64),destination(64,64);
             recovery::State state{};state.mode=recovery::Mode::Draw;state.monitor={0,0,64,64};state.zoom=2;state.penWidth=5;state.rootPenWidth=5;
             SetPixel(source.dc,32,48,RGB(21,91,201));client.Commit(state,source.dc,nullptr,nullptr,true);
+            client.Note(WM_DISPLAYCHANGE,32);
+            const auto& note=fixture.shared->diagnostic;
+            Require(note.message==WM_DISPLAYCHANGE && note.wordParam==32 && note.thread==GetCurrentThreadId() &&
+                    note.mode==state.mode && note.zoom==state.zoom && note.process==GetCurrentProcessId(),
+                    "Message and mode updates preserve the complete supervisor diagnostic snapshot");
             recovery::State first{};Require(recovery::Latest(*fixture.shared,first),"First checkpoint");
+            client.CommitLiveViewport(first.monitor,first.monitor,{13,17},2);
+            recovery::State afterPan{};
+            Require(recovery::Latest(*fixture.shared,afterPan) && afterPan.sequence==first.sequence,
+                    "A pan cannot overwrite a drawing checkpoint");
             Require(client.RestoreCanvas(first,destination.dc)&&GetPixel(destination.dc,32,48)==RGB(21,91,201),"Restore exact canvas");
             SetPixel(source.dc,32,48,RGB(201,91,21));client.Commit(state,source.dc,nullptr,nullptr,true);
             recovery::State second{};Require(recovery::Latest(*fixture.shared,second)&&second.sequence>first.sequence,"Second checkpoint");

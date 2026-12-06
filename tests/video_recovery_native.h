@@ -1,5 +1,11 @@
 #pragma once
 inline bool failNextRepairTransform{};
+inline unsigned liveHostAlphaWrites{};
+BOOL WINAPI CountLiveHostAlpha(HWND window, COLORREF key, BYTE alpha, DWORD flags) {
+    if (window == g_hWndLiveZoom && flags == LWA_ALPHA)
+        ++liveHostAlphaWrites;
+    return SetLayeredWindowAttributes(window, key, alpha, flags);
+}
 BOOL WINAPI RepairTestTransform(HWND window, PMAGTRANSFORM transform) {
     if (failNextRepairTransform) {
         failNextRepairTransform = false;
@@ -68,6 +74,13 @@ void RunVideoRecoveryRegression(HWND host) {
     for (float factor : {1.0f, 1.5f, 2.75f, 4.0f}) {
         std::cout << "case=zoom factor=" << factor << std::endl;
         const auto before = enter(factor);
+        const auto previousAlphaSetter = pSetLayeredWindowAttributes;
+        pSetLayeredWindowAttributes = CountLiveHostAlpha;
+        const auto restoreAlphaSetter = zoomit::OnExit([&] { pSetLayeredWindowAttributes = previousAlphaSetter; });
+        liveHostAlphaWrites = 0;
+        for (int i = 0; i < 10; ++i)
+            SendMessage(g_hWndLiveZoom, WM_USER_SESSION_TICK, 0, 0);
+        require(liveHostAlphaWrites == 0, "Steady ticks retain the host opacity without rewriting it");
         const HWND foreground = GetForegroundWindow(), old = g_hWndLiveZoomMag;
         SendMessage(
             g_hWndMain, WM_DISPLAYCHANGE, 32,
@@ -76,6 +89,10 @@ void RunVideoRecoveryRegression(HWND host) {
         SendMessage(g_hWndMain, WM_HOTKEY, ZOOM_HOTKEY, MAKELPARAM(MOD_CONTROL, '1'));
         waitRepair();
         verify(before);
+        BYTE alpha{};
+        DWORD flags{};
+        require(liveHostAlphaWrites == 1 && GetLayeredWindowAttributes(g_hWndLiveZoom, nullptr, &alpha, &flags)
+                && (flags & LWA_ALPHA) && alpha == 255, "Repair reapplies full host opacity");
         require(g_hWndLiveZoomMag != old, "A fresh native magnifier replaces the old control");
         if (factor == 1)
             require(g_ZoomIndicator.Visible(), "Persistent 1x indicator survives repair");

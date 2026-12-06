@@ -44,6 +44,7 @@ constexpr UINT WM_USER_WHITEBOARD_CHANGED = WM_USER + 132;
 #define SNIP_HOTKEY			    8
 #define SNIP_SAVE_HOTKEY		    9
 constexpr LPARAM MENU_HOTKEY_REQUEST = 4;
+constexpr LPARAM CAPTURE_FOR_DRAW = 5;
 
 #define ZOOM_PAGE	  0
 #define LIVE_PAGE	  1
@@ -139,6 +140,7 @@ DWORD	g_BreakToggleMod;
 DWORD   g_SnipToggleMod;
 
 BOOLEAN	g_ZoomOnLiveZoom = FALSE;
+static float g_LiveZoomLevel = 1.0f; // Frozen Draw owns this factor until the live view is restored.
 DWORD	g_PenWidth = PEN_WIDTH;
 float   g_BlurRadius = NORMAL_BLUR_RADIUS;
 HWND	hWndOptions = NULL;
@@ -2363,11 +2365,11 @@ void InvalidateCursorMoveArea( HWND hWnd, float zoomLevel, int width, int height
 // SavCursorArea
 //
 //----------------------------------------------------------------------------
-void SaveCursorArea( HDC hDcTarget, HDC hDcSource, POINT pt )
+BOOL SaveCursorArea( HDC hDcTarget, HDC hDcSource, POINT pt, DWORD width = g_PenWidth )
 {
     OutputDebug( L"SaveCursorArea\n");
-    int penWidth = g_PenWidth + 2;
-    BitBlt( hDcTarget, 0, 0, penWidth +CURSOR_ARM_LENGTH*2, penWidth +CURSOR_ARM_LENGTH*2,
+    int penWidth = width + 2;
+    return BitBlt( hDcTarget, 0, 0, penWidth +CURSOR_ARM_LENGTH*2, penWidth +CURSOR_ARM_LENGTH*2,
         hDcSource, static_cast<INT> (pt.x- penWidth /2)-CURSOR_ARM_LENGTH,
         static_cast<INT>(pt.y- penWidth /2)-CURSOR_ARM_LENGTH, SRCCOPY|CAPTUREBLT );
 }
@@ -2480,6 +2482,13 @@ static PenWidths ResizedPen(PenWidths previous, int requested, float scale, bool
         ? static_cast<DWORD>((std::clamp)(static_cast<int>(width / scale), 1, MAX_PEN_WIDTH))
         : previous.base;
     return {static_cast<DWORD>(width), base};
+}
+
+// The canvas is a borderless window covering this monitor in desktop coordinates.
+static POINT CapturedDrawPoint(POINT physical, const RECT& monitor, const RECT* source) noexcept {
+    const POINT screen = source ? ScalePointInRects(physical, *source, monitor) : physical;
+    return {(std::clamp)(screen.x, monitor.left, monitor.right - 1) - monitor.left,
+            (std::clamp)(screen.y, monitor.top, monitor.bottom - 1) - monitor.top};
 }
 
 void ResizePen( HWND hWnd, HDC hdcScreenCompat, HDC hdcScreenCursorCompat, POINT prevPt,
@@ -2596,7 +2605,6 @@ LRESULT APIENTRY MainWndProcImpl(
 
     static DEVMODE	secondaryDevMode;
     static RECT		g_LiveZoomSourceRect;
-    static float	g_LiveZoomLevel;
     static float	zoomLevel;
     static float	zoomTelescopeStep;
     static float	zoomTelescopeTarget;
@@ -3036,7 +3044,11 @@ LRESULT APIENTRY MainWndProcImpl(
             POINT origin{saved.monitor.left + 1, saved.monitor.top + 1}; MONITORINFO current{};
             restored = UpdateMonitorInfo(origin, &current) && EqualRect(&current.rcMonitor, &saved.monitor);
             if (restored) {
-                SetCursorPos(origin.x, origin.y);
+                // LiveZoom stores its pointer in desktop coordinates. Keep it with
+                // the restored view when it still belongs to the same monitor.
+                const POINT anchor = saved.mode == recovery::Mode::LiveZoom && PtInRect(&current.rcMonitor, saved.view)
+                    ? saved.view : origin;
+                SetCursorPos(anchor.x, anchor.y);
                 g_PenColor = saved.color; g_PenWidth = saved.penWidth; g_RootPenWidth = saved.rootPenWidth;
                 g_DrawPointer = static_cast<BOOLEAN>(saved.pointerArrow);
                 if (saved.mode == recovery::Mode::LiveZoom || saved.liveActive || saved.mode == recovery::Mode::FrozenLiveDraw) {
@@ -3232,15 +3244,18 @@ LRESULT APIENTRY MainWndProcImpl(
                 if( IsWindowVisible( g_hWndLiveZoom )) {
 
                     OutputDebug(L"   In Live zoom\n");
-                    SendMessage(hWnd, WM_HOTKEY, ZOOM_HOTKEY, wParam == LIVE_DRAW_HOTKEY ? LIVE_DRAW_ZOOM : 0);
+                    SendMessage(hWnd, WM_HOTKEY, ZOOM_HOTKEY, wParam == LIVE_DRAW_HOTKEY ? LIVE_DRAW_ZOOM : CAPTURE_FOR_DRAW);
                     if (!g_Zoomed) { abandonFailedDrawingEntry(); break; }
 
                 } else {
                     OutputDebug(L"   Not in Live zoom\n");
-                    SendMessage( hWnd, WM_HOTKEY, ZOOM_HOTKEY, wParam == LIVE_DRAW_HOTKEY ? LIVE_DRAW_ZOOM : 0 );
+                    SendMessage( hWnd, WM_HOTKEY, ZOOM_HOTKEY, wParam == LIVE_DRAW_HOTKEY ? LIVE_DRAW_ZOOM : CAPTURE_FOR_DRAW );
                     if (!g_Zoomed) { abandonFailedDrawingEntry(); break; }
                     zoomLevel = zoomTelescopeTarget = 1;
-                    SendMessage( hWnd, WM_LBUTTONDOWN, 0, MAKELPARAM( cursorPos.x, cursorPos.y ));
+                    if (wParam == LIVE_DRAW_HOTKEY) {
+                        const POINT point = CapturedDrawPoint(cursorPos, monInfo.rcMonitor, nullptr);
+                        SendMessage(hWnd, WM_LBUTTONDOWN, 0, MAKELPARAM(point.x, point.y));
+                    }
                 }
                 if(wParam == LIVE_DRAW_HOTKEY) {
 
@@ -3515,6 +3530,8 @@ LRESULT APIENTRY MainWndProcImpl(
 
                     // Settle LiveZoom before Draw or Snip captures the view.
                     const HWND captureLive = IsWindowVisible(g_hWndLiveZoom) ? g_hWndLiveZoom : nullptr;
+                    const bool enterDraw = lParam == CAPTURE_FOR_DRAW ||
+                        (captureLive && lParam != LIVE_DRAW_ZOOM && lParam != SHALLOW_ZOOM);
                     if (captureLive)
                         SendMessage(captureLive, WM_USER_FINISH_LIVE_ZOOM_ANIMATION, 0, 0);
                     // Prepare into local owners; callbacks still observe the previous mode.
@@ -3531,7 +3548,11 @@ LRESULT APIENTRY MainWndProcImpl(
                             cursorPos.y = (std::clamp)(cursorPos.y, preparedLive.monitor.top, preparedLive.monitor.bottom-1);
                         }
                     } else if (haveMonitor) haveMonitor = UpdateMonitorInfo(cursorPos, &preparedMonitor);
-                    if (!haveMonitor || !prepared.Allocate(preparedMonitor.rcMonitor, g_PenWidth, g_PenColor)) {
+                    const float penScale = haveMonitor && captureLive ? preparedLive.factor : 1.0f;
+                    const DWORD entryWidth = enterDraw
+                        ? ResizedPen({g_PenWidth, g_RootPenWidth}, static_cast<int>(g_RootPenWidth * penScale), penScale, false).screen
+                        : g_PenWidth;
+                    if (!haveMonitor || !prepared.Allocate(preparedMonitor.rcMonitor, entryWidth, g_PenColor)) {
                         recovery::client.Serious(L"Preparazione risorse Zoom", ERROR_NOT_ENOUGH_MEMORY);
                         if (IsWindowVisible(g_hWndLiveZoom)) {
                             SendMessage(g_hWndLiveZoom, WM_USER_MAGNIFY_CURSOR, TRUE, 0);
@@ -3546,18 +3567,32 @@ LRESULT APIENTRY MainWndProcImpl(
                         SendMessage(captureLive, WM_USER_SESSION_TICK, 0, 0);
                         LiveViewport current{};
                         if (!SendMessage(captureLive, WM_USER_GET_LIVE_VIEWPORT, 0, reinterpret_cast<LPARAM>(&current)) ||
-                            current.generation != preparedLive.generation || !EqualRect(&current.monitor,&preparedMonitor.rcMonitor)) {
+                            current.generation != preparedLive.generation || (enterDraw && current.factor != penScale) ||
+                            !EqualRect(&current.monitor,&preparedMonitor.rcMonitor)) {
                             if (preparedLive.generation == g_LiveSessionGeneration && IsWindowVisible(captureLive))
                                 SendMessage(captureLive, WM_USER_MAGNIFY_CURSOR, TRUE, 0);
                             break;
                         }
                         preparedLive = current;
                     }
-                    if (!prepared.Capture()) {
+                    POINT drawPoint{};
+                    const bool captured = prepared.Capture();
+                    bool ready = captured;
+                    if (ready && enterDraw) {
+                        const RECT& monitor = preparedMonitor.rcMonitor;
+                        drawPoint = CapturedDrawPoint(cursorPos, monitor, captureLive ? &preparedLive.source : nullptr);
+                        const HGDIOBJ previous = zoomit::runtime::Permit(zoomit::runtime::Api::Graphics)
+                            ? SelectObject(prepared.canvas, prepared.pen) : nullptr;
+                        ready = previous && previous != HGDI_ERROR &&
+                            SaveCursorArea(prepared.cursor, prepared.canvas, drawPoint, entryWidth) &&
+                            (!captureLive || SetCursorPos(monitor.left + drawPoint.x, monitor.top + drawPoint.y));
+                    }
+                    if (!ready) {
                         const DWORD error = GetLastError();
                         if (captureLive && preparedLive.generation == g_LiveSessionGeneration && IsWindowVisible(captureLive))
                             SendMessage(captureLive, WM_USER_MAGNIFY_CURSOR, TRUE, 0);
-                        recovery::client.Serious(L"Cattura schermo Zoom", error ? error : ERROR_GEN_FAILURE);
+                        recovery::client.Serious(captured ? L"Preparazione puntatore Draw" : L"Cattura schermo Zoom",
+                                                 error ? error : ERROR_GEN_FAILURE);
                         break;
                     }
                     hdcScreen = std::exchange(prepared.screen, nullptr);
@@ -3584,6 +3619,31 @@ LRESULT APIENTRY MainWndProcImpl(
                     // Go full screen
                     g_ActiveWindow = GetForegroundWindow();
                     OutputDebug( L"active window: %x\n", PtrToLong(g_ActiveWindow) );
+
+                    // Enter Draw without sending a fake mouse-down. The first real stroke owns the first Undo.
+                    if (enterDraw) {
+                        zoomLevel = zoomTelescopeTarget = 1.0f;
+                        zoomTelescopeStep = 0;
+                        g_ZoomOnLiveZoom = captureLive != nullptr;
+                        if (captureLive) {
+                            g_LiveZoomSourceRect = preparedLive.source;
+                            g_LiveZoomLevel = preparedLive.factor;
+                        }
+                        g_PenWidth = entryWidth;
+                        forcePenResize = FALSE;
+                        cursorPos = prevPt = drawPoint;
+                        g_Drawing = g_HaveDrawn = TRUE;
+                        g_Tracing = FALSE;
+                        DrawCursor(hdcScreenCompat, prevPt, zoomLevel, width, height);
+                        EnableDisableStickyKeys(FALSE);
+                        boundRc = BoundMouse(zoomLevel, &monInfo, width, height, &cursorPos);
+                        ShowMainWindow(hWnd, monInfo, width, height);
+                        if (captureLive) HideLiveZoomWindow(captureLive);
+                        // Magnifier teardown selects the system arrow. On a stationary
+                        // pointer Windows may not send another WM_SETCURSOR to the canvas.
+                        SetCursor(nullptr);
+                        break;
+                    }
 
                     if( lParam != LIVE_DRAW_ZOOM) {
 
@@ -3617,20 +3677,7 @@ LRESULT APIENTRY MainWndProcImpl(
                         }
 
                         UpdateWindow( hWnd ); // overwrites where cursor erased
-                        if( lParam != SHALLOW_ZOOM )
-                        {
-                            // Put the drawing cursor where the magnified cursor was
-                            OutputDebug(L"Setting cursor\n");
-
-                            if (lParam != LIVE_DRAW_ZOOM)
-                            {
-                                cursorPos = ScalePointInRects( cursorPos, g_LiveZoomSourceRect, monInfo.rcMonitor );
-                                SetCursorPos( cursorPos.x, cursorPos.y );
-                                UpdateWindow( hWnd ); // overwrites where cursor erased
-                                SendMessage( hWnd, WM_LBUTTONDOWN, 0, MAKELPARAM( cursorPos.x, cursorPos.y ));
-                            }
-                        }
-                        else
+                        if (lParam == SHALLOW_ZOOM)
                         {
                             InvalidateRect( hWnd, NULL, FALSE );
                         }
@@ -5154,6 +5201,11 @@ LRESULT APIENTRY MainWndProcImpl(
             if( wParam == 2 && zoomLevel == 1 ) {
 
                 g_Zoomed = FALSE;
+                // Esc can close the canvas before a pen-up arrives. End its input
+                // ownership before reopening LiveZoom or dispatching further messages.
+                activePointerId = 0;
+                g_PenDown = FALSE;
+                g_Tracing = FALSE;
                 if( g_ZoomOnLiveZoom )
                 {
                     POINT exitingCursor{};
@@ -5187,7 +5239,26 @@ LRESULT APIENTRY MainWndProcImpl(
                 // Restore live zoom if we came from that mode
                 if( g_ZoomOnLiveZoom ) {
 
-                    SendMessage( g_hWndLiveZoom, WM_USER_SET_ZOOM, EncodeZoomLevel(g_LiveZoomLevel), reinterpret_cast<LPARAM>(&g_LiveZoomSourceRect) );
+                    LiveViewport reopened{};
+                    RECT target = g_LiveZoomSourceRect;
+                    bool restored = IsWindowVisible(g_hWndLiveZoom) &&
+                        SendMessage(g_hWndLiveZoom, WM_USER_GET_LIVE_VIEWPORT, 0, reinterpret_cast<LPARAM>(&reopened)) &&
+                        (EqualRect(&reopened.monitor, &monInfo.rcMonitor) ||
+                         zoomit::video::FitViewport(g_LiveZoomSourceRect, monInfo.rcMonitor,
+                                                   reopened.monitor, g_LiveZoomLevel, target));
+                    if (restored) {
+                        restored = SendMessage(g_hWndLiveZoom, WM_USER_SET_ZOOM, EncodeZoomLevel(g_LiveZoomLevel),
+                                               reinterpret_cast<LPARAM>(&target)) != 0;
+                        if (!restored && g_VideoRepairPending)
+                            restored = SendMessage(g_hWndLiveZoom, WM_USER_SET_ZOOM, EncodeZoomLevel(g_LiveZoomLevel),
+                                                   reinterpret_cast<LPARAM>(&target)) != 0;
+                    }
+                    if (!restored) {
+                        recovery::client.Serious(L"Ripristino LiveZoom dopo Draw", ERROR_GEN_FAILURE);
+                        forcePenResize = TRUE;
+                        resetToIdle();
+                        break;
+                    }
                     g_ZoomOnLiveZoom = FALSE;
                     if (IsWindowVisible(g_hWndLiveZoom))
                         SendMessage(g_hWndLiveZoom, WM_USER_MAGNIFY_CURSOR, TRUE, 0);
@@ -5473,7 +5544,6 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
 #endif
     static POINT	lastCursorPos;
     POINT			adjustedCursorPos{}, zoomCenterPos{};
-    int				moveWidth, moveHeight;
     int				sourceRectHeight, sourceRectWidth;
     DWORD			curTickCount;
     RECT			sourceRect{};
@@ -5638,6 +5708,9 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
                                     SWP_NOACTIVATE | SWP_NOZORDER) != FALSE;
         }
         if (restored && !g_fullScreenWorkaround) {
+            restored = pSetLayeredWindowAttributes && pSetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
+        }
+        if (restored && !g_fullScreenWorkaround) {
             const DWORD style = WS_CHILD | (repairCursor ? MS_SHOWMAGNIFIEDCURSOR : 0);
             if (zoomit::runtime::Permit(zoomit::runtime::Api::Graphics))
                 g_hWndLiveZoomMag = CreateWindowExW(0, WC_MAGNIFIER, L"MagnifierWindow", style, 0, 0, width, height,
@@ -5769,6 +5842,12 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
         // Magnification is initialized once by the application.
         if (pDwmIsCompositionEnabled) pDwmIsCompositionEnabled(&dwmEnabled);
 
+        // The host keeps its alpha between frames. Reapply it when rebuilding
+        // after a display failure, so an ordinary tick only updates the view.
+        if (!g_fullScreenWorkaround &&
+            (!pSetLayeredWindowAttributes || !pSetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA)))
+            return -1;
+
         // Create the zoom window
         if( !g_fullScreenWorkaround ) {
 
@@ -5781,7 +5860,7 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
 
         if (!g_fullScreenWorkaround && !g_hWndLiveZoomMag) return -1;
         ShowWindow( hWnd, SW_SHOW );
-        InvalidateRect( g_hWndLiveZoomMag, NULL, TRUE );
+        zoomit::runtime::InvalidateMagnifier(g_hWndLiveZoomMag);
 
         if( !g_fullScreenWorkaround )
             SetForegroundWindow(static_cast<HWND>(reinterpret_cast<LPCREATESTRUCT>(lParam)->lpCreateParams));
@@ -5836,10 +5915,10 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
             // was started while we were live zoomed?
             if( g_ZoomOnLiveZoom ) {
 
-                // The caller restores the saved factor and source rectangle immediately.
+                // The caller installs the exact saved viewport before returning to the message loop.
                 prevZoomStepTickCount = 0;
-                zoomLevel = zoomTelescopeTarget = 2.0f;
-                zoomTelescopeStep = ZOOM_LEVEL_STEP_IN;
+                zoomLevel = zoomTelescopeTarget = g_LiveZoomLevel;
+                zoomTelescopeStep = 0;
 
             } else {
 
@@ -5871,7 +5950,7 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
             if (!timers.Start(hWnd, 0, ZOOM_LEVEL_STEP_TIME)) {
                 graphicsFailure(L"Timer LiveZoom"); return 0;
             }
-            SendMessage(hWnd, WM_USER_SESSION_TICK, 0, 0);
+            if (!g_ZoomOnLiveZoom) SendMessage(hWnd, WM_USER_SESSION_TICK, 0, 0);
             ShowZoomIndicator(zoomTelescopeTarget,hWnd,true);
         
         } else {
@@ -5916,7 +5995,7 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
             if( g_SelectionActive == TRUE )
             {
                 // Still redraw to keep the contents live
-                InvalidateRect( g_hWndLiveZoomMag, nullptr, TRUE );
+                zoomit::runtime::InvalidateMagnifier(g_hWndLiveZoomMag);
                 break;
             }
 
@@ -5941,17 +6020,14 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
             memset(&matrix, 0, sizeof(matrix));
             if( !g_fullScreenWorkaround ) {
 
-                pSetLayeredWindowAttributes( hWnd, 0, 255, LWA_ALPHA );
-                SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-                
-                OutputDebug(L"LIVEZOOM RECLAIM\n");
+                zoomit::KeepLiveWindowOnTop(hWnd, g_ZoomIndicator.Window());
             }
 
             sourceRectWidth = lastSourceRect.right - lastSourceRect.left;
             sourceRectHeight = lastSourceRect.bottom - lastSourceRect.top;
-            moveWidth = sourceRectWidth/LIVEZOOM_MOVE_REGIONS;
-            moveHeight = sourceRectHeight/LIVEZOOM_MOVE_REGIONS;
+            const POINT oldCenter{lastSourceRect.left + sourceRectWidth / 2,
+                                  lastSourceRect.top + sourceRectHeight / 2};
+            zoomCenterPos = oldCenter;
             curTickCount = GetTickCount();
             const bool wasMoving = zoomLevel != zoomTelescopeTarget;
             if (forceTransform || (wasMoving &&
@@ -5991,26 +6067,12 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
 
             } else if (!holdRestoredView) {
 
-                int xOffset = cursorPos.x - lastSourceRect.left;
-                int yOffset = cursorPos.y - lastSourceRect.top;
-                zoomCenterPos.x = 0; 
-                zoomCenterPos.y = 0; 
-                if( xOffset < moveWidth ) 
-                    zoomCenterPos.x = lastSourceRect.left + sourceRectWidth/2 - (moveWidth - xOffset);
-                else if( xOffset > moveWidth * (LIVEZOOM_MOVE_REGIONS-1) ) 
-                    zoomCenterPos.x = lastSourceRect.left + sourceRectWidth/2 + (xOffset - moveWidth*(LIVEZOOM_MOVE_REGIONS-1));
-                if( yOffset < moveHeight )
-                    zoomCenterPos.y = lastSourceRect.top + sourceRectHeight/2 - (moveHeight - yOffset);
-                else if( yOffset > moveHeight * (LIVEZOOM_MOVE_REGIONS-1) )
-                    zoomCenterPos.y = lastSourceRect.top + sourceRectHeight/2 + (yOffset - moveHeight*(LIVEZOOM_MOVE_REGIONS-1));
+                zoomCenterPos.x = zoomit::runtime::PanAxisCenter(lastSourceRect.left, lastSourceRect.right, cursorPos.x,
+                                                               monInfo.rcMonitor.left, monInfo.rcMonitor.right, LIVEZOOM_MOVE_REGIONS);
+                zoomCenterPos.y = zoomit::runtime::PanAxisCenter(lastSourceRect.top, lastSourceRect.bottom, cursorPos.y,
+                                                               monInfo.rcMonitor.top, monInfo.rcMonitor.bottom, LIVEZOOM_MOVE_REGIONS);
             }
-            if( matrix.v[0][0] || zoomCenterPos.x || zoomCenterPos.y ) {
-                
-                if( zoomCenterPos.y == 0 ) 
-                    zoomCenterPos.y = lastSourceRect.top + sourceRectHeight/2;
-                if( zoomCenterPos.x == 0 )
-                    zoomCenterPos.x = lastSourceRect.left + sourceRectWidth/2;
-
+            if (matrix.v[0][0] || zoomCenterPos.x != oldCenter.x || zoomCenterPos.y != oldCenter.y) {
                 int zoomWidth = static_cast<int>(width / zoomLevel);
                 int zoomHeight = static_cast<int>(height/ zoomLevel);
                 sourceRect.left = zoomCenterPos.x - zoomWidth / 2;
@@ -6070,12 +6132,16 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
                         graphicsFailure(L"Trasformazione LiveZoom", true); return 0;
                     }
                 }
+                // The lens timer already coalesces pointer input into displayed frames.
+                // Save a successful pan before returning, even if no further tick occurs.
+                if (recovery::client.Supervised() && !exiting && !g_ZoomOnLiveZoom && !g_bSaveInProgress)
+                    recovery::client.CommitLiveViewport(monInfo.rcMonitor, sourceRect, lastCursorPos, zoomLevel);
             }
 
             if( !g_fullScreenWorkaround ) {
 
                 // Force redraw to refresh screen contents
-                InvalidateRect(g_hWndLiveZoomMag, NULL, TRUE);
+                zoomit::runtime::InvalidateMagnifier(g_hWndLiveZoomMag);
             }
 
             // Only an explicit exit tears down the magnifier after its final 1x frame.
@@ -6260,8 +6326,11 @@ LRESULT CALLBACK LiveZoomWndProcImpl(HWND hWnd, UINT message, WPARAM wParam, LPA
             if (!zoomit::runtime::ValidViewport(requestedSource, monInfo.rcMonitor, requestedZoom)) {
                 recovery::client.Serious(L"Vista LiveZoom non valida", ERROR_INVALID_PARAMETER); return 0;
             }
-            POINT restoredCursor{};
-            if (!zoomit::runtime::ReadCursor(&restoredCursor)) return 0;
+            // The transformation depends only on the saved view. Keep the last known
+            // position if the input desktop temporarily withholds the cursor.
+            POINT restoredCursor = lastCursorPos;
+            POINT sampled{};
+            if (zoomit::runtime::ReadCursor(&sampled)) restoredCursor = sampled;
             memset(&matrix, 0, sizeof(matrix));
             matrix.v[0][0] = requestedZoom;
             matrix.v[0][2] = (-static_cast<float>(requestedSource.left) * requestedZoom);

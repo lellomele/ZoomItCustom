@@ -25,15 +25,20 @@ void CALLBACK Drive(HWND,UINT,UINT_PTR timer,DWORD) noexcept {
         else if(action==Action::Stop)current->Stop();
         else {
             SendMessage(window,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(100,100));
+            const auto graphicsCalls=zoomit::runtime::Calls(zoomit::runtime::Api::Graphics);
+            SendMessage(window,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(100,100));
+            require(zoomit::runtime::Calls(zoomit::runtime::Api::Graphics)==graphicsCalls,
+                    "A duplicate preview must not rebuild its GDI region");
             if(action==Action::BorderFailure)zoomit::runtime::FailAt(zoomit::runtime::Api::Graphics,failStage);
-            SendMessage(window,WM_LBUTTONUP,0,MAKELPARAM(100,100));
+            SendMessage(window,WM_LBUTTONUP,0,MAKELPARAM(114,107));
         }
         if(action==Action::CaptureLoss || action==Action::Stop || action==Action::BorderFailure) {
             zoomit::runtime::Clear();SendMessage(window,WM_LBUTTONUP,0,MAKELPARAM(100,100));
             require(current->TestCancelled() && !current->TestWindow() && !current->TestDragging(),"Capture loss, stop and region failure must reject late mouse-up events");
         } else {
             const RECT selected=current->SelectedRect();
-            require(selected.left==20 && selected.top==20 && selected.right==101 && selected.bottom==101,"A normal drag must preserve its inclusive selected pixel rectangle");
+            require(selected.left==20 && selected.top==20 && selected.right==115 && selected.bottom==108,
+                    "Selection must include the button-up pixel even without a final move");
             require(!current->TestDragging() && GetCapture()!=window,"Completing selection must release only its owned capture");
         }
     });

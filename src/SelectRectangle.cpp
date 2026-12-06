@@ -215,16 +215,29 @@ LRESULT SelectRectangle::WindowProc( HWND window, UINT message, WPARAM wordParam
         [[fallthrough]];
     }
     case WM_MOUSEMOVE:
-        if(!m_cancel && !m_selected && m_dragging && GetCapture()==window)
-        {
-            RECT rect{};if(!GetClientRect(window,&rect) || !zoomit::runtime::ValidRect(rect)){Stop();return 0;}
-            POINT point{(std::clamp)(static_cast<LONG>(GET_X_LPARAM(longParam)),rect.left,rect.right-1),
-                        (std::clamp)(static_cast<LONG>(GET_Y_LPARAM(longParam)),rect.top,rect.bottom-1)};
-            const LONG minimum=(std::max)(1L,(std::min)(static_cast<LONG>(MinSize()),(std::min)(rect.right-rect.left,rect.bottom-rect.top)));
-            m_selectedRect=ForceRectInBounds(RectFromPointsMinSize(m_startPoint,point,minimum),rect);
-            if(!ApplySelectionRegion(window,rect,m_selectedRect)){Stop();return 0;}
+    case WM_LBUTTONUP:
+    {
+        if(m_cancel || m_selected || !m_dragging)return 0;
+        if(GetCapture()!=window){Stop();return 0;}
+        RECT rect{};
+        if(!GetClientRect(window,&rect) || !zoomit::runtime::ValidRect(rect)){Stop();return 0;}
+        POINT point{(std::clamp)(static_cast<LONG>(GET_X_LPARAM(longParam)),rect.left,rect.right-1),
+                    (std::clamp)(static_cast<LONG>(GET_Y_LPARAM(longParam)),rect.top,rect.bottom-1)};
+        const LONG minimum=(std::max)(1L,(std::min)(static_cast<LONG>(MinSize()),(std::min)(rect.right-rect.left,rect.bottom-rect.top)));
+        const RECT selection=ForceRectInBounds(RectFromPointsMinSize(m_startPoint,point,minimum),rect);
+        if(message == WM_LBUTTONUP) {
+            // The final input sample may differ from the last preview fed to WM_MOUSEMOVE.
+            m_selectedRect=selection;
+            m_dragging=false;
+            RestoreClip();
+            ReleaseCapture();
+            if(!ShowSelected())Stop();
+        } else if(!EqualRect(&selection,&m_selectedRect)) {
+            m_selectedRect=selection;
+            if(!ApplySelectionRegion(window,rect,m_selectedRect))Stop();
         }
         return 0;
+    }
 
     case WM_CANCELMODE:
         if(!m_selected && !m_cancel)Stop();
@@ -247,15 +260,6 @@ LRESULT SelectRectangle::WindowProc( HWND window, UINT message, WPARAM wordParam
         }
         return 0;
 
-    case WM_LBUTTONUP:
-    {
-        // Ignore a button-up from an aborted drag or a previously completed selection.
-        if(m_cancel || m_selected || !m_dragging)return 0;
-        if(GetCapture()!=window){Stop();return 0;}
-        m_dragging=false;RestoreClip();ReleaseCapture();
-        if(!ShowSelected())Stop();
-        return 0;
-    }
     case WM_NCHITTEST:
         if( m_selected )
         {

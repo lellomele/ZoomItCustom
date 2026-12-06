@@ -1564,25 +1564,23 @@ int main(int argc, char** argv) {
             settings.ReadRegSettings(table);
             require(number==42 && binary[0]==1 && binary[3]==4,"Malformed registry data must preserve valid defaults");
         }
-        P_DRAW_UNDO history=nullptr;
-        DeleteOldestUndo(&history);
-        require(GetOldestUndo(history)==nullptr,"Empty undo history");
+        zoomit::DrawHistory history;
         HDC screen=CreateDC(L"DISPLAY",nullptr,nullptr,nullptr);
         HDC dc=CreateCompatibleDC(screen);
         HBITMAP bitmap=CreateCompatibleBitmap(screen,1920,1080);
         SelectObject(dc,bitmap);
         const DWORD gdiBefore=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
+        SetPixel(dc,0,0,RGB(255,255,255));
         for(int i=0;i<40;++i) {
+            require(history.Begin(dc,1920,1080) && history.Touch({0,0,1,1}), "Prepare a small drawing edit");
             SetPixel(dc,0,0,RGB(i,0,0));
-            PushDrawUndo(dc,&history,1920,1080);
+            require(history.Finish()==zoomit::DrawHistory::Result::Changed,"Commit changed pixels");
         }
-        size_t count=0;
-        for(auto item=history;item;item=item->Next) ++count;
-        require(count<=8,"Undo history must stay within 64 MiB at 1080p");
-        SetPixel(dc,0,0,RGB(255,0,0));
-        require(PopDrawUndo(dc,&history,1920,1080),"Undo available");
-        require(GetPixel(dc,0,0)==RGB(39,0,0),"Undo must restore image content");
-        DeleteDrawUndoList(&history);
+        const size_t count=history.Count();
+        require(count==40 && history.Bytes()<=64ull*1024*1024,"Retain forty small edits within the undo budget");
+        require(history.Undo(dc)==zoomit::DrawHistory::Result::Changed,"Undo available");
+        require(GetPixel(dc,0,0)==RGB(38,0,0),"Undo must restore image content");
+        history.Clear();
         const DWORD undoGdiAfter=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
         if(undoGdiAfter>gdiBefore)
             std::cerr<<"Undo resource mismatch: before="<<gdiBefore<<" after="<<undoGdiAfter<<"\n";

@@ -4,7 +4,7 @@
 
 namespace {
 POINT testCursor{320,260};
-bool denyCursor{}, controlDown{};
+bool denyCursor{}, controlDown{}, shiftDown{}, tabDown{}, buttonDown{}, historyGesturesOnly{};
 unsigned syntheticFrames{};
 HCURSOR lastCursorRequest{};
 
@@ -19,7 +19,11 @@ BOOL WINAPI ReadPointer(POINT* position) {
     return TRUE;
 }
 BOOL WINAPI MovePointer(int x, int y) { testCursor = {x,y}; return TRUE; }
-SHORT WINAPI KeyState(int key) { return key == VK_CONTROL && controlDown ? SHORT(0x8000) : 0; }
+SHORT WINAPI KeyState(int key) {
+    const bool down = (key==VK_CONTROL && controlDown) || (key==VK_SHIFT && shiftDown) ||
+                      (key==VK_TAB && tabDown) || (key==VK_LBUTTON && buttonDown);
+    return down ? SHORT(0x8000) : 0;
+}
 BOOL WINAPI CapturePrivateFrame(HDC dst, int x, int y, int width, int height,
                                 HDC src, int sourceX, int sourceY, DWORD operation) {
     if (GetObjectType(src) == OBJ_DC && (operation & CAPTUREBLT)) {
@@ -166,15 +170,18 @@ void CheckTransitions() {
     Require(canvas!=nullptr,"Frozen canvas");
     const LPARAM start=MAKELPARAM(100,100), finish=MAKELPARAM(200,100);
     SendMessage(g_hWndMain,WM_MOUSEMOVE,0,start);
+    SendMessage(g_hWndMain,WM_LBUTTONDOWN,MK_LBUTTON,start);
     zoomit::runtime::FailAt(Api::Capture,1);
-    Require(!SendMessage(g_hWndMain,WM_LBUTTONDOWN,MK_LBUTTON,start) && Mode()==11 &&
-            GetPixel(canvas,150,100)==RGB(255,255,255),"Failed stroke snapshot must preserve the canvas");
+    SendMessage(g_hWndMain,WM_LBUTTONUP,0,finish);
+    Require(Mode()==11 && GetPixel(canvas,150,100)==RGB(255,255,255),
+            "Failure at the first ink capture must discard the unfinished gesture");
     zoomit::runtime::Clear();
+    SendMessage(g_hWndMain,WM_MOUSEMOVE,0,start);
     SendMessage(g_hWndMain,WM_LBUTTONDOWN,MK_LBUTTON,start);
     SendMessage(g_hWndMain,WM_LBUTTONUP,0,finish);
     const auto ink=GetPixel(canvas,150,100);
-    Require(ink!=CLR_INVALID && ink!=RGB(255,255,255) && zoomit::runtime::Calls(Api::Capture)==1,
-            "First real stroke must own the first successful Undo");
+    Require(ink!=CLR_INVALID && ink!=RGB(255,255,255) && zoomit::runtime::Calls(Api::Capture)>0,
+            "First real stroke records recoverable pixels");
     SendMessage(g_hWndMain,WM_RBUTTONDOWN,0,finish);
     const auto ring=reinterpret_cast<HCURSOR>(SendMessage(g_hWndMain,WM_TEST_QUERY_SUSPENDED_CURSOR,0,0));
     Require(Mode()==25 && ring && lastCursorRequest==ring &&
@@ -243,6 +250,7 @@ void CheckPenContactExit() {
     SendMessage(g_hWndMain, WM_LBUTTONUP, 0, MAKELPARAM(150, 100));
     ExitDraw();
 }
+#include "drawing_history_gestures.h"
 DWORD WINAPI Worker(LPVOID desktop) {
     if (!SetThreadDesktop(static_cast<HDESK>(desktop))) return 77;
     if (!MagInitialize()) return 77;
@@ -265,6 +273,7 @@ DWORD WINAPI Worker(LPVOID desktop) {
         // Install after WM_CREATE so that tests do not read user settings.
         SetWindowLongPtrW(g_hWndMain,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(MainWndProc));
         auto releaseWindow=zoomit::OnExit([]{ DestroyWindow(g_hWndMain); });
+        if (historyGesturesOnly) { CheckHistoryGestures(); return 0; }
         CheckMonitorOrigins();
         CheckTransitions();
         CheckDesktopDrawingCursor();
@@ -276,7 +285,8 @@ DWORD WINAPI Worker(LPVOID desktop) {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    historyGesturesOnly = argc==2 && std::strcmp(argv[1],"--undo-gestures")==0;
     const auto name=L"ZoomItFrozenDrawTest_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(GetTickCount64());
     const auto directory=std::filesystem::temp_directory_path()/name;
     if (!std::filesystem::create_directory(directory)) return 1;

@@ -1,4 +1,5 @@
 #pragma once
+#include "DrawHistory.h"
 #include "RuntimeSafety.h"
 #include <cstdint>
 #include <climits>
@@ -20,13 +21,15 @@ inline bool DrawingBitmapExtent(HDC dc,SIZE& extent) noexcept {
 // Work only on pixels present in the actual canvas. Clip before constructing
 // the effect mask, so offscreen coordinates never cause oversized allocations.
 inline bool ClipDrawingBounds(HDC destination,HDC background,int64_t left,int64_t top,
-                              int64_t right,int64_t bottom,Gdiplus::Rect& clipped) noexcept {
+                              int64_t right,int64_t bottom,Gdiplus::Rect& clipped,bool* outside=nullptr) noexcept {
+    if(outside)*outside=false;
     SIZE target{},source{};
     if(!DrawingBitmapExtent(destination,target) || !DrawingBitmapExtent(background,source))return false;
     left=(std::max)(int64_t{0},left);top=(std::max)(int64_t{0},top);
     right=(std::min)(right,static_cast<int64_t>((std::min)(target.cx,source.cx)));
     bottom=(std::min)(bottom,static_cast<int64_t>((std::min)(target.cy,source.cy)));
-    if(right<=left || bottom<=top || right>INT_MAX || bottom>INT_MAX)return false;
+    if(right<=left || bottom<=top){if(outside)*outside=true;return false;}
+    if(right>INT_MAX || bottom>INT_MAX)return false;
     clipped={static_cast<INT>(left),static_cast<INT>(top),static_cast<INT>(right-left),static_cast<INT>(bottom-top)};
     return ValidDrawingBounds(clipped);
 }
@@ -43,7 +46,8 @@ public:
         return {liveDcs.load(),liveBitmaps.load(),deleteFailures.load()};
     }
 #endif
-    DrawingDib(HDC source,const Gdiplus::Rect& bounds) {
+    DrawingDib(HDC source,const Gdiplus::Rect& bounds,
+               const zoomit::DrawHistory* history=nullptr,HDC canvas=nullptr) {
         using zoomit::runtime::Api;
         if(!source || !ValidDrawingBounds(bounds))return;
         SIZE extent{};
@@ -63,8 +67,11 @@ public:
         if(!bits)return;
         if(!zoomit::runtime::Permit(Api::Capture))return;
         const auto old=SelectObject(dc_,bitmap_);if(!old || old==HGDI_ERROR)return;
-        if(!zoomit::runtime::Permit(Api::Capture) ||
-           !BitBlt(dc_,0,0,bounds.Width,bounds.Height,source,bounds.X,bounds.Y,SRCCOPY))return;
+        if(!zoomit::runtime::Permit(Api::Capture))return;
+        if(history) {
+            const RECT area{bounds.X,bounds.Y,bounds.X+bounds.Width,bounds.Y+bounds.Height};
+            if(!history->CopyHighlightReference(dc_,area,canvas,source))return;
+        } else if(!BitBlt(dc_,0,0,bounds.Width,bounds.Height,source,bounds.X,bounds.Y,SRCCOPY))return;
         // Complete queued GDI writes before exposing the pixels to CPU code.
         if(!zoomit::runtime::Permit(Api::Flush) || !GdiFlush())return;
         pixels_=static_cast<BYTE*>(bits);
@@ -109,12 +116,12 @@ public:
 };
 
 bool PaintDrawingMask(HDC destination,HDC background,const Gdiplus::Rect& bounds,
-                      Gdiplus::Bitmap& mask,bool blur) {
+                      Gdiplus::Bitmap& mask,bool blur,const zoomit::DrawHistory* history=nullptr) {
     if(!destination || !background || !ValidDrawingBounds(bounds) || mask.GetLastStatus()!=Gdiplus::Ok ||
        mask.GetWidth()<static_cast<UINT>(bounds.Width) || mask.GetHeight()<static_cast<UINT>(bounds.Height))return false;
     DrawingBitmapLock maskLock(mask);if(!maskLock.valid())return false;
     DrawingDib output(destination,bounds);if(!output.pixels())return false;
-    DrawingDib original(background,bounds);if(!original.pixels())return false;
+    DrawingDib original(background,bounds,history,destination);if(!original.pixels())return false;
     Gdiplus::Bitmap originalBitmap(bounds.Width,bounds.Height,bounds.Width*4,PixelFormat32bppARGB,original.pixels());
     if(originalBitmap.GetLastStatus()!=Gdiplus::Ok)return false;
     if(blur) {
@@ -141,23 +148,24 @@ bool PaintDrawingMask(HDC destination,HDC background,const Gdiplus::Rect& bounds
         BitBlt(destination,bounds.X,bounds.Y,bounds.Width,bounds.Height,output.dc(),0,0,SRCCOPY)!=FALSE;
 }
 
-void DrawMaskedLine(HDC destination,HDC background,const Gdiplus::Rect& requested,
-                    POINT from,POINT to,Gdiplus::Pen* pen,bool blur) {
-    if(!pen || pen->GetLastStatus()!=Gdiplus::Ok || requested.Width<=0 || requested.Height<=0)return;
+bool DrawMaskedLine(HDC destination,HDC background,const Gdiplus::Rect& requested,
+                    POINT from,POINT to,Gdiplus::Pen* pen,bool blur,const zoomit::DrawHistory* history=nullptr) {
+    if(!pen || pen->GetLastStatus()!=Gdiplus::Ok || requested.Width<=0 || requested.Height<=0)return false;
     Gdiplus::Rect bounds;
+    bool outside{};
     if(!ClipDrawingBounds(destination,background,requested.X,requested.Y,
-       static_cast<int64_t>(requested.X)+requested.Width,static_cast<int64_t>(requested.Y)+requested.Height,bounds))return;
-    Gdiplus::Bitmap mask(bounds.Width,bounds.Height,PixelFormat32bppARGB);if(mask.GetLastStatus()!=Gdiplus::Ok)return;
+       static_cast<int64_t>(requested.X)+requested.Width,static_cast<int64_t>(requested.Y)+requested.Height,bounds,&outside))return outside;
+    Gdiplus::Bitmap mask(bounds.Width,bounds.Height,PixelFormat32bppARGB);if(mask.GetLastStatus()!=Gdiplus::Ok)return false;
     {
         Gdiplus::Graphics graphics(&mask);
         if(graphics.GetLastStatus()!=Gdiplus::Ok || graphics.Clear(Gdiplus::Color(0,0,0,0))!=Gdiplus::Ok ||
            graphics.DrawLine(pen,static_cast<Gdiplus::REAL>(static_cast<int64_t>(from.x)-bounds.X),
                static_cast<Gdiplus::REAL>(static_cast<int64_t>(from.y)-bounds.Y),
                static_cast<Gdiplus::REAL>(static_cast<int64_t>(to.x)-bounds.X),
-               static_cast<Gdiplus::REAL>(static_cast<int64_t>(to.y)-bounds.Y))!=Gdiplus::Ok)return;
-        graphics.Flush(Gdiplus::FlushIntentionSync);if(graphics.GetLastStatus()!=Gdiplus::Ok)return;
+               static_cast<Gdiplus::REAL>(static_cast<int64_t>(to.y)-bounds.Y))!=Gdiplus::Ok)return false;
+        graphics.Flush(Gdiplus::FlushIntentionSync);if(graphics.GetLastStatus()!=Gdiplus::Ok)return false;
     }
-    PaintDrawingMask(destination,background,bounds,mask,blur);
+    return PaintDrawingMask(destination,background,bounds,mask,blur,history);
 }
 
 void DrawEffectShape(DWORD shape,HDC destination,Gdiplus::Brush* brush,

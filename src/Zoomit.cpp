@@ -20,6 +20,7 @@
 #include "Recovery.h"
 #include "VideoRecovery.h"
 #include "GraphicsSession.h"
+#include "DrawHistory.h"
 #include "RuntimeSafety.h"
 #include "Startup.h"
 #include "LiveZoomWheel.h"
@@ -167,6 +168,7 @@ DWORD g_TestSaveFilter = 1;
 void (*g_TestBeforeSaveDialog)() = nullptr;
 constexpr UINT WM_TEST_QUERY_MODE = WM_APP + 17;
 constexpr UINT WM_TEST_QUERY_CANVAS = WM_APP + 18;
+constexpr UINT WM_TEST_QUERY_UNDO_BYTES = WM_APP + 25;
 constexpr UINT WM_TEST_QUERY_SUSPENDED_CURSOR = WM_APP + 19;
 constexpr UINT WM_TEST_QUERY_VIEW = WM_APP + 20;
 #endif
@@ -1889,144 +1891,13 @@ INT_PTR CALLBACK OptionsProc( HWND hDlg, UINT message,
 
 //----------------------------------------------------------------------------
 //
-// DeleteDrawUndoList
-//
-//----------------------------------------------------------------------------
-void DeleteDrawUndoList( P_DRAW_UNDO *DrawUndoList )
-{
-    P_DRAW_UNDO	nextUndo;
-
-    nextUndo = *DrawUndoList;
-    while( nextUndo ) {
-
-        *DrawUndoList = nextUndo->Next;
-        DeleteDC( nextUndo->hDc );
-        DeleteObject( nextUndo->hBitmap );
-        free( nextUndo );
-        nextUndo = *DrawUndoList;
-    }
-    *DrawUndoList = NULL;
-}
-
-//----------------------------------------------------------------------------
-//
-// PopDrawUndo
-//
-//----------------------------------------------------------------------------
-BOOLEAN PopDrawUndo( HDC hDc, P_DRAW_UNDO *DrawUndoList, 
-                  int width, int height )
-{
-    P_DRAW_UNDO	nextUndo;
-
-    nextUndo = *DrawUndoList;
-    if( nextUndo ) {
-
-        if (!zoomit::runtime::Permit(zoomit::runtime::Api::Capture) ||
-            !BitBlt(hDc, 0, 0, width, height, nextUndo->hDc, 0, 0, SRCCOPY|CAPTUREBLT) || !GdiFlush()) return FALSE;
-        *DrawUndoList = nextUndo->Next;
-        DeleteDC( nextUndo->hDc );
-        DeleteObject( nextUndo->hBitmap );
-        free( nextUndo );
-        return TRUE;
-
-    } else {
-
-        Beep( 700, 200 );
-        return FALSE;
-    }
-}
-
-
-//----------------------------------------------------------------------------
-//
-// DeleteOldestUndo
-//
-//----------------------------------------------------------------------------
-void DeleteOldestUndo(P_DRAW_UNDO* list)
-{
-    if (!list || !*list) return;
-    P_DRAW_UNDO* tail = list;
-    while ((*tail)->Next) tail = &(*tail)->Next;
-    auto undo = *tail;
-    *tail = nullptr;
-    DeleteDC(undo->hDc);
-    DeleteObject(undo->hBitmap);
-    free(undo);
-}
-
-//----------------------------------------------------------------------------
-//
-// GetOldestUndo
-// 
-//----------------------------------------------------------------------------
-P_DRAW_UNDO GetOldestUndo(P_DRAW_UNDO list)
-{
-    if (!list) return nullptr;
-    while (list->Next) list = list->Next;
-    return list;
-}
-
-
-//----------------------------------------------------------------------------
-//
-// PushDrawUndo
-//
-//----------------------------------------------------------------------------
-bool PushDrawUndo(HDC dc, P_DRAW_UNDO* list, int width, int height)
-{
-    if (!dc || !list || width <= 0 || height <= 0) return false;
-    constexpr uint64_t budget = 64ull * 1024 * 1024;
-    const uint64_t snapshotBytes = static_cast<uint64_t>(width) * height * 4;
-    const size_t capacity = static_cast<size_t>(std::clamp<uint64_t>(budget / snapshotBytes, 1, MAX_UNDO_HISTORY));
-    if (!zoomit::runtime::Permit(zoomit::runtime::Api::Graphics)) return false;
-    auto bitmap = CreateCompatibleBitmap(dc, width, height);
-    if (!bitmap) return false;
-    auto undo = static_cast<P_DRAW_UNDO>(calloc(1, sizeof(DRAW_UNDO)));
-    if (!undo) { DeleteObject(bitmap); return false; }
-    undo->hDc = CreateCompatibleDC(dc);
-    undo->hBitmap = bitmap;
-    const HGDIOBJ previous = undo->hDc ? SelectObject(undo->hDc, bitmap) : nullptr;
-    if (!previous || previous == HGDI_ERROR || !zoomit::runtime::Permit(zoomit::runtime::Api::Capture) ||
-        !BitBlt(undo->hDc, 0, 0, width, height, dc, 0, 0, SRCCOPY) || !GdiFlush()) {
-        if (undo->hDc) DeleteDC(undo->hDc);
-        DeleteObject(bitmap);
-        free(undo);
-        return false;
-    }
-    // Commit the replacement only after copying succeeds, so an interrupted
-    // stroke cannot roll back to an older, unrelated drawing.
-    size_t count = 0;
-    for (auto entry = *list; entry; entry = entry->Next) ++count;
-    while (count >= capacity) { DeleteOldestUndo(list); --count; }
-    undo->Next = *list;
-    *list = undo;
-    return true;
-}
-
-//----------------------------------------------------------------------------
-//
-
-//
-//----------------------------------------------------------------------------
-
-
-//----------------------------------------------------------------------------
-//
 // BlankScreenArea
 //
 //----------------------------------------------------------------------------
-void BlankScreenArea( HDC hDc, PRECT Rc, int BlankMode )
+bool BlankScreenArea(HDC dc, const RECT* area, WPARAM mode)
 {
-    if( BlankMode == 'K' ) {
-
-        HBRUSH hBrush = CreateSolidBrush( RGB( 0, 0, 0 ));
-        FillRect( hDc, Rc, hBrush );
-        DeleteObject( static_cast<HGDIOBJ>(hBrush) );
-
-    } else {
-
-        FillRect( hDc, Rc, GetSysColorBrush( COLOR_WINDOW ));
-    }
+    const HBRUSH brush = mode == 'K' ? static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)) : GetSysColorBrush(COLOR_WINDOW);
+    return FillRect(dc, area, brush) != 0;
 }
 
 //----------------------------------------------------------------------------
@@ -2491,19 +2362,90 @@ static POINT CapturedDrawPoint(POINT physical, const RECT& monitor, const RECT* 
             (std::clamp)(screen.y, monitor.top, monitor.bottom - 1) - monitor.top};
 }
 
-void ResizePen( HWND hWnd, HDC hdcScreenCompat, HDC hdcScreenCursorCompat, POINT prevPt,
+static RECT DrawShapeRect(DWORD shape, POINT anchor, POINT end) noexcept {
+    if (shape == DRAW_LINE || shape == DRAW_ARROW) return {anchor.x, anchor.y, end.x, end.y};
+    return {(std::min)(anchor.x,end.x), (std::min)(anchor.y,end.y),
+            (std::max)(anchor.x,end.x), (std::max)(anchor.y,end.y)};
+}
+
+static bool TouchDrawLine(zoomit::DrawHistory& history, POINT a, POINT b, LONG pad) noexcept {
+    // Sample the straight segment in short boxes. A long diagonal need not capture a whole display.
+    const LONG dx = b.x-a.x, dy = b.y-a.y;
+    const int steps = 1 + (std::max)(abs(dx), abs(dy)) / 128;
+    POINT from = a;
+    for (int step=1; step<=steps; ++step) {
+        const POINT to{a.x+MulDiv(dx,step,steps),a.y+MulDiv(dy,step,steps)};
+        if (!history.Touch({(std::min)(from.x,to.x)-pad, (std::min)(from.y,to.y)-pad,
+                            (std::max)(from.x,to.x)+pad+1, (std::max)(from.y,to.y)+pad+1})) return false;
+        from = to;
+    }
+    return true;
+}
+
+static bool TouchDrawShape(zoomit::DrawHistory& history, DWORD shape, RECT rect) noexcept {
+    const LONG pad = g_PenWidth+3;
+    const POINT a{rect.left,rect.top}, b{rect.right,rect.bottom};
+    if (shape == DRAW_LINE || shape == DRAW_ARROW) {
+        if (!TouchDrawLine(history,a,b,pad)) return false;
+        // DrawArrow puts the head at the anchor, extending 2.5 widths back and 1.5 sideways.
+        const LONG head = 4*g_PenWidth+4;
+        return shape != DRAW_ARROW || history.Touch({a.x-head,a.y-head,a.x+head+1,a.y+head+1});
+    }
+    const bool outline = !PEN_COLOR_HIGHLIGHT(g_PenColor) && (g_PenColor & 0xFFFFFF) != COLOR_BLUR;
+    if (shape == DRAW_RECTANGLE && outline) {
+        const POINT tr{b.x,a.y}, bl{a.x,b.y};
+        return TouchDrawLine(history,a,tr,pad) && TouchDrawLine(history,tr,b,pad) &&
+               TouchDrawLine(history,b,bl,pad) && TouchDrawLine(history,bl,a,pad);
+    }
+    if (shape == DRAW_ELLIPSE && outline && b.y > a.y && b.x > a.x) {
+        // On each half the horizontal radius is monotone. Capture only the left
+        // and right arcs of each band, including the stroke and antialias fringe.
+        const double rx = (b.x-a.x)/2.0, ry = (b.y-a.y)/2.0;
+        const double cx = a.x+rx, cy = a.y+ry;
+        const auto radiusAt = [&](double y) {
+            const double n = (y-cy)/ry;
+            return rx*std::sqrt((std::max)(0.0, 1.0-n*n));
+        };
+        for (LONG y=a.y; y<b.y; y+=96) {
+            const LONG next = (std::min)(y+96,b.y);
+            const double first = radiusAt(y), last = radiusAt(next);
+            const double outer = (y<=cy && cy<=next) ? rx : (std::max)(first,last);
+            const double inner = (std::min)(first,last);
+            if (!history.Touch({LONG(std::floor(cx-outer))-pad,y-pad,LONG(std::ceil(cx-inner))+pad+1,next+pad+1}) ||
+                !history.Touch({LONG(std::floor(cx+inner))-pad,y-pad,LONG(std::ceil(cx+outer))+pad+1,next+pad+1}))
+                return false;
+        }
+        return true;
+    }
+    InflateRect(&rect,pad,pad);
+    ++rect.right; ++rect.bottom;
+    return history.Touch(rect);
+}
+
+void ResizePen( HWND hWnd, HDC hdcScreenCompat, HDC hdcScreenCursorCompat, HPEN& selectedPen, POINT prevPt,
                 BOOLEAN g_Tracing, BOOLEAN *g_Drawing, float g_LiveZoomLevel, 
                 BOOLEAN isUser, int newWidth )
 {
     const PenWidths next = ResizedPen({g_PenWidth, g_RootPenWidth}, newWidth,
                                       g_ZoomOnLiveZoom ? g_LiveZoomLevel : 1.0f, isUser != FALSE);
     if (next.screen == g_PenWidth) return;
+    if (g_Tracing) {
+        HPEN replacement = CreatePen(PS_SOLID, next.screen, g_PenColor & 0xFFFFFF);
+        const HGDIOBJ previous = replacement ? SelectObject(hdcScreenCompat, replacement) : nullptr;
+        if (!previous || previous == HGDI_ERROR) {
+            if (replacement) DeleteObject(replacement);
+            return;
+        }
+        DeleteObject(selectedPen);
+        selectedPen = replacement;
+    }
     if (!g_Tracing) RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
     g_PenWidth = next.screen;
     if (g_RootPenWidth != next.base) {
         g_RootPenWidth = next.base;
         PersistSettings();
     }
+    if (g_Tracing) return; // The current gesture retains ownership until button-up.
     SaveCursorArea( hdcScreenCursorCompat, hdcScreenCompat, prevPt );
     *g_Drawing = FALSE;
     EnableDisableStickyKeys( TRUE );
@@ -2615,16 +2557,15 @@ LRESULT APIENTRY MainWndProcImpl(
     static POINT	prevPt;
 
 
-    static P_DRAW_UNDO drawUndoList = NULL;
+    static zoomit::DrawHistory drawHistory;
 
     static BOOLEAN	g_HaveDrawn = FALSE;
     static DWORD	g_DrawingShape = 0;
-    static DWORD    prevPenWidth = g_PenWidth;
+    static bool shapePreview = false;
+    static bool strokeCursor = false;
     static POINT	g_RectangleAnchor;
     static RECT		g_rcRectangle;
     static BOOLEAN	g_Tracing = FALSE;
-    static int		g_BlankedScreen = 0;
-    static int		g_StraightDirection = 0;
     static BOOLEAN	g_Drawing = FALSE;
     static bool drawingSuspended = false;
     static unsigned captureOperationDepth = 0;
@@ -2689,7 +2630,8 @@ LRESULT APIENTRY MainWndProcImpl(
         timers.StopAll(); canvasDirty = false; activePointerId = 0;
         endSuspension();
         suspendedCursor.Reset();
-        DeleteDrawUndoList(&drawUndoList);
+        drawHistory.Clear();
+        shapePreview = strokeCursor = false;
 
         DeleteDC(hdcScreenCompat); hdcScreenCompat = nullptr;
         DeleteDC(hdcScreenCursorCompat); hdcScreenCursorCompat = nullptr;
@@ -2725,6 +2667,115 @@ LRESULT APIENTRY MainWndProcImpl(
         SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
         ShowWindow(hWnd, SW_HIDE); RestoreSystemPointer();
         g_Whiteboard.Close();
+    };
+    const auto paintDrawingCursor = [&]() {
+        SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, prevPt);
+        DrawCursor(hdcScreenCompat, prevPt, zoomLevel, width, height);
+    };
+    const auto removeStrokeOverlay = [&]() {
+        if (shapePreview) {
+            SetROP2(hdcScreenCompat, R2_NOTXORPEN);
+            DrawShape(g_DrawingShape, hdcScreenCompat, &g_rcRectangle);
+            SetROP2(hdcScreenCompat, R2_COPYPEN);
+            shapePreview = false;
+        }
+        if (strokeCursor) {
+            RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
+            strokeCursor = false;
+        }
+    };
+    const auto rollbackDrawingEdit = [&]() {
+        if (drawHistory.Cancel() != zoomit::DrawHistory::Result::Failed) return true;
+        recovery::client.Serious(L"Ripristino tratto interrotto", ERROR_GEN_FAILURE);
+        resetToIdle();
+        return false;
+    };
+    const auto finishDrawingEdit = [&]() {
+        const auto result = drawHistory.Finish();
+        if (result == zoomit::DrawHistory::Result::Failed) {
+            recovery::client.Serious(L"Memorizzazione tratto Draw", ERROR_GEN_FAILURE);
+            rollbackDrawingEdit();
+            return false;
+        }
+        if (result == zoomit::DrawHistory::Result::Changed) canvasDirty = true;
+        return true;
+    };
+    const auto cancelDrawingStroke = [&]() {
+        removeStrokeOverlay();
+        g_Tracing = FALSE;
+        g_DrawingShape = 0;
+        activePointerId = 0;
+        g_PenDown = FALSE;
+        if (drawHistory.Active() && !rollbackDrawingEdit()) return false;
+        if (g_Drawing) paintDrawingCursor();
+        InvalidateRect(hWnd, nullptr, FALSE);
+        return true;
+    };
+    const auto undoDrawingEdit = [&]() {
+        if (g_Tracing || !drawHistory.Count()) return false;
+        if (g_Drawing) RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
+        const auto result = drawHistory.Undo(hdcScreenCompat);
+        if (result == zoomit::DrawHistory::Result::CanvasLost) {
+            recovery::client.Serious(L"Ripristino tela Draw", ERROR_GEN_FAILURE);
+            resetToIdle();
+            return false;
+        }
+        if (result == zoomit::DrawHistory::Result::Failed)
+            recovery::client.Serious(L"Ripristino cronologia Draw", ERROR_GEN_FAILURE);
+        if (g_Drawing) paintDrawingCursor();
+        InvalidateRect(hWnd, nullptr, FALSE);
+        if (result != zoomit::DrawHistory::Result::Changed) return false;
+        canvasDirty = true;
+        return true;
+    };
+    const auto applyStrokeSegment = [&](POINT from, POINT to) {
+        if (from.x == to.x && from.y == to.y) return true;
+        const auto bounds = GetLineBounds(from, to, g_PenWidth);
+        const bool blur = (g_PenColor & 0xFFFFFF) == COLOR_BLUR;
+        const bool highlight = PEN_COLOR_HIGHLIGHT(g_PenColor);
+        // Effects blit their full scratch rectangle. Capture that same region.
+        if (blur || highlight) {
+            if (!drawHistory.Touch({bounds.X, bounds.Y, bounds.GetRight(), bounds.GetBottom()})) return false;
+        } else if (!TouchDrawLine(drawHistory, from, to, g_PenWidth + 2)) return false;
+        Gdiplus::Pen pen(ColorFromColorRef(g_PenColor), static_cast<Gdiplus::REAL>(g_PenWidth));
+        pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+        if (blur || highlight) {
+            if (!DrawMaskedLine(hdcScreenCompat, blur ? hdcScreenCompat : hdcScreenSaveCompat, bounds,
+                                from, to, &pen, blur, blur ? nullptr : &drawHistory)) return false;
+        } else {
+            Gdiplus::Graphics graphics(hdcScreenCompat);
+            if (!(GetWindowLongPtr(hWnd, GWL_EXSTYLE) & WS_EX_LAYERED))
+                graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            if (graphics.DrawLine(&pen, static_cast<int>(from.x), static_cast<int>(from.y),
+                                  static_cast<int>(to.x), static_cast<int>(to.y)) != Gdiplus::Ok) return false;
+        }
+        InvalidateGdiplusRect(hWnd, bounds);
+        return true;
+    };
+    const auto finishDrawingStroke = [&](POINT end) {
+        removeStrokeOverlay();
+        if (g_DrawingShape) {
+            RECT shape = DrawShapeRect(g_DrawingShape, g_RectangleAnchor, end);
+            if (shape.top != shape.bottom || shape.left != shape.right) {
+                if (g_SnapToGrid && (g_DrawingShape == DRAW_LINE || g_DrawingShape == DRAW_ARROW)) {
+                    if (abs(shape.bottom-shape.top) < abs(shape.right-shape.left)/10) shape.bottom = shape.top-1;
+                    if (abs(shape.right-shape.left) < abs(shape.bottom-shape.top)/10) shape.right = shape.left-1;
+                }
+                if (!TouchDrawShape(drawHistory, g_DrawingShape, shape)) {
+                    cancelDrawingStroke(); return false;
+                }
+                DrawShape(g_DrawingShape, hdcScreenCompat, &shape, true);
+            }
+        } else if (!applyStrokeSegment(prevPt, end)) {
+            cancelDrawingStroke(); return false;
+        }
+        prevPt = end;
+        g_Tracing = FALSE;
+        g_DrawingShape = 0;
+        const bool completed = finishDrawingEdit();
+        if (g_Drawing) paintDrawingCursor();
+        InvalidateRect(hWnd, nullptr, FALSE);
+        return completed;
     };
     const auto publish = [&](bool copyCanvas) noexcept {
         if (g_SelectionActive || g_bSaveInProgress || g_Tracing) return;
@@ -2816,13 +2867,11 @@ LRESULT APIENTRY MainWndProcImpl(
         if(encoded)ShowZoomIndicator(DecodeZoomLevel(static_cast<WPARAM>(encoded)),g_hWndLiveZoom,true);
     });
     bool skipCheckpoint = false;
-    bool canvasChangedThisDispatch = false;
     const auto checkpointAtReturn = zoomit::OnExit([&] {
         --dispatchDepth;
         if(!dispatchDepth)g_Whiteboard.SetInputBlocked(g_Zoomed || g_TimerActive || hWndOptions || g_SelectionActive || g_bSaveInProgress || captureOperationDepth);
         if (skipCheckpoint || dispatchDepth || std::uncaught_exceptions() != exceptions || message == WM_CREATE ||
             message == WM_DESTROY || message == WM_NCDESTROY || recovery::client.Recovering()) return;
-        canvasDirty |= canvasChangedThisDispatch;
         const bool changed = message == WM_HOTKEY || message == WM_LBUTTONUP || message == WM_USER_EXIT_MODE || message == WM_USER_EXIT_ZOOM ||
             message == WM_KEYDOWN || message == WM_COMMAND || message == recovery::RestoreMessage;
         if (canvasDirty || changed || message == WM_MOUSEWHEEL || message == WM_TIMER || message == WM_USER_SESSION_TICK || message == recovery::ResetMessage ||
@@ -3017,16 +3066,8 @@ LRESULT APIENTRY MainWndProcImpl(
     case WM_CANCELMODE:
     case WM_CAPTURECHANGED: {
         if (message == WM_CAPTURECHANGED && intentionalCaptureRelease) return 0;
-        const bool unfinished = g_Tracing != FALSE;
-        g_Tracing = FALSE; g_DrawingShape = 0; g_PenDown = FALSE; activePointerId = 0;
-        if (unfinished && drawUndoList && g_Zoomed) {
-            if (!PopDrawUndo(hdcScreenCompat, &drawUndoList, width, height)) {
-                recovery::client.Serious(L"Annullamento tratto interrotto", ERROR_GEN_FAILURE); resetToIdle(); return 0;
-            }
-            canvasDirty = true;
-            if (g_Drawing) { SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, prevPt); DrawCursor(hdcScreenCompat, prevPt, zoomLevel, width, height); }
-            InvalidateRect(hWnd, nullptr, FALSE);
-        }
+        if (g_Tracing) cancelDrawingStroke();
+        else { g_PenDown = FALSE; activePointerId = 0; }
         return 0;
     }
     case recovery::RestoreMessage: {
@@ -3145,6 +3186,8 @@ LRESULT APIENTRY MainWndProcImpl(
         throw std::bad_alloc{};
     case WM_TEST_QUERY_CANVAS:
         return reinterpret_cast<LRESULT>(hdcScreenCompat);
+    case WM_TEST_QUERY_UNDO_BYTES:
+        return static_cast<LRESULT>(drawHistory.Bytes());
     case WM_TEST_QUERY_SUSPENDED_CURSOR:
         return drawingSuspended ? reinterpret_cast<LRESULT>(suspendedCursor.Get()) : 0;
     case WM_TEST_QUERY_VIEW:
@@ -3609,7 +3652,6 @@ LRESULT APIENTRY MainWndProcImpl(
                     GetObject(hbmpCompat, sizeof(bmp), &bmp);
                     g_Zoomed = TRUE; g_DrawingShape = FALSE; canvasDirty = true;
 
-                    g_BlankedScreen = FALSE;
 
                     g_Drawing = FALSE;
 
@@ -3753,12 +3795,8 @@ LRESULT APIENTRY MainWndProcImpl(
 
             g_PenInverted = penInverted;
             if (g_PenInverted) {
-                if (PopDrawUndo(hdcScreenCompat, &drawUndoList, width, height)) {
-                    canvasDirty = true;
-
-                    SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, prevPt);
-                    InvalidateRect(hWnd, NULL, FALSE);
-                }
+                if (g_Tracing) cancelDrawingStroke();
+                else undoDrawingEdit();
             }
         } else if( g_PenDown && !penInverted) {
 
@@ -3789,18 +3827,13 @@ LRESULT APIENTRY MainWndProcImpl(
             g_PenDown = TRUE;
             activePointerId = GET_POINTERID_WPARAM(wParam);
 
-            // The preparatory contact owns one undo snapshot only if accepted.
-            if (!SendPenMessage(hWnd, WM_LBUTTONDOWN, lParam)) {
+            // A plain Zoom canvas needs one activation before its first pen stroke.
+            // An active drawing or a suspended drawing starts/resumes on the contact itself.
+            if (!g_Drawing && !drawingSuspended && !SendPenMessage(hWnd, WM_LBUTTONDOWN, lParam)) {
                 activePointerId = 0; g_PenDown = FALSE; return TRUE;
             }
-            SendPenMessage(hWnd, WM_MOUSEMOVE, lParam);
-            SendPenMessage(hWnd, WM_LBUTTONUP, lParam);
-            SendPenMessage(hWnd, WM_MOUSEMOVE, lParam);
-            if (PopDrawUndo(hdcScreenCompat, &drawUndoList, width, height)) canvasDirty = true;
-
-            // Enter tracing mode
             if (!SendPenMessage(hWnd, WM_LBUTTONDOWN, lParam)) {
-                activePointerId = 0; g_PenDown = FALSE;
+                activePointerId = 0; g_PenDown = FALSE; return TRUE;
             }
         }
         break;
@@ -3837,8 +3870,8 @@ LRESULT APIENTRY MainWndProcImpl(
             {
 
                 if( g_Drawing && (LOWORD( wParam ) & MK_CONTROL) ) {
-
-                    ResizePen( hWnd, hdcScreenCompat, hdcScreenCursorCompat, prevPt,
+                    if (g_Tracing) removeStrokeOverlay();
+                    ResizePen( hWnd, hdcScreenCompat, hdcScreenCursorCompat, hDrawingPen, prevPt,
                         g_Tracing, &g_Drawing, g_LiveZoomLevel, TRUE, g_PenWidth + delta );
 
                 // Perform static zoom unless in liveDraw
@@ -3918,6 +3951,7 @@ LRESULT APIENTRY MainWndProcImpl(
         case 'X':
         case 'P':
             if( (g_Zoomed || g_TimerActive)) {
+                if (g_Tracing) removeStrokeOverlay();
             
                 PDWORD	penColor;
                 if( g_TimerActive )
@@ -3985,23 +4019,8 @@ LRESULT APIENTRY MainWndProcImpl(
             break;
 
         case 'Z':
-            if( (GetKeyState( VK_CONTROL ) & 0x8000 ) && g_HaveDrawn && !g_Tracing ) {
-
-                if( PopDrawUndo( hdcScreenCompat, &drawUndoList, width, height )) {
-                    canvasDirty = true;
-                
-                    if( g_Drawing ) {
-
-                        SaveCursorArea( hdcScreenCursorCompat, hdcScreenCompat, prevPt );
-                        SendMessage( hWnd, WM_MOUSEMOVE, 0, MAKELPARAM( prevPt.x, prevPt.y ));			
-                    }
-                    else {
-
-                        SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, prevPt);
-                    }
-                    InvalidateRect( hWnd, NULL, FALSE );
-                }
-            }
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && g_HaveDrawn && !g_Tracing)
+                undoDrawingEdit();
             break;
 
         case VK_SPACE:
@@ -4016,68 +4035,55 @@ LRESULT APIENTRY MainWndProcImpl(
             break;
 
         case 'W':
-        case 'K':
-            // Block user-driven sketch pad in liveDraw
-            if( lParam != LIVE_DRAW_ZOOM
-                && ( GetWindowLongPtr( hWnd, GWL_EXSTYLE ) & WS_EX_LAYERED ) )
-            {
+        case 'K': {
+            const bool initialLiveBackground = lParam == LIVE_DRAW_ZOOM;
+            if (!g_Zoomed || (!initialLiveBackground && (GetWindowLongPtr(hWnd, GWL_EXSTYLE) & WS_EX_LAYERED)))
                 break;
-            }
+            if (g_Tracing && !cancelDrawingStroke()) break;
+            if (!g_Drawing && !drawingSuspended &&
+                !SendMessage(hWnd, WM_LBUTTONDOWN, static_cast<WPARAM>(-1), MAKELPARAM(cursorPos.x, cursorPos.y)))
+                break;
 
-            // because we don't really handle going from white to black.
-            if( g_Zoomed) {
-
-                if( !g_Drawing ) {
-
-                    if (!SendMessage(hWnd, WM_LBUTTONDOWN, 0, MAKELPARAM(cursorPos.x, cursorPos.y))) break;
-                }
-                // Restore area where cursor was previously
-                RestoreCursorArea( hdcScreenCompat, hdcScreenCursorCompat, prevPt );
-                if (!PushDrawUndo(hdcScreenCompat, &drawUndoList, width, height)) {
-                    DrawCursor(hdcScreenCompat, prevPt, zoomLevel, width, height);
+            if (g_Drawing) RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
+            RECT area{0,0,width,height};
+            if (initialLiveBackground) {
+                if (!BlankScreenArea(hdcScreenCompat, &area, wParam)) {
+                    recovery::client.Serious(L"Sfondo iniziale LiveDraw", ERROR_GEN_FAILURE);
+                    resetToIdle();
                     break;
                 }
-                g_BlankedScreen = static_cast<int>(wParam);
-                rc.top = rc.left = 0;
-                rc.bottom = height;
-                rc.right = width;
-                BlankScreenArea( hdcScreenCompat, &rc, g_BlankedScreen );
                 canvasDirty = true;
-                InvalidateRect( hWnd, NULL, FALSE );
-
-                // Save area that's going to be occupied by new cursor position
-                SaveCursorArea( hdcScreenCursorCompat, hdcScreenCompat, prevPt );
-                SendMessage( hWnd, WM_MOUSEMOVE, 0, MAKELPARAM( prevPt.x, prevPt.y ));				
+            } else if (drawHistory.Begin(hdcScreenCompat, width, height)) {
+                if (drawHistory.Touch(area) && BlankScreenArea(hdcScreenCompat, &area, wParam)) {
+                    finishDrawingEdit();
+                } else if (!rollbackDrawingEdit()) {
+                    break;
+                }
             }
+            if (g_Drawing) paintDrawingCursor();
+            InvalidateRect(hWnd, nullptr, FALSE);
             break;
+        }
 
-        case 'E':
-
-            if( g_HaveDrawn) {
-
-                DeleteDrawUndoList( &drawUndoList );
-                canvasDirty = true;
-                g_HaveDrawn = FALSE;
-                OutputDebug(L"Erase\n");
-                if(GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_LAYERED) {
-                    SendMessage(hWnd, WM_KEYDOWN, 'K', 0);
-                }
-                else {
-                    BitBlt(hdcScreenCompat, 0, 0, bmp.bmWidth,
-                        bmp.bmHeight, hdcScreenSaveCompat, 0, 0, SRCCOPY | CAPTUREBLT);
-
-                    if (g_Drawing) {
-
-                        OutputDebug(L"Erase: draw cursor\n");
-                        SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, prevPt);
-                        DrawCursor(hdcScreenCompat, prevPt, zoomLevel, width, height);
-                        g_HaveDrawn = TRUE;
-                    }
-                }
-                InvalidateRect( hWnd, NULL, FALSE );
-                g_BlankedScreen = FALSE;
-            } 
+        case 'E': {
+            if (!g_Zoomed || !g_HaveDrawn) break;
+            if (g_Tracing && !cancelDrawingStroke()) break;
+            const bool layered = (GetWindowLongPtr(hWnd, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+            RECT area{0,0,width,height};
+            const bool erased = layered ? BlankScreenArea(hdcScreenCompat, &area, 'K') :
+                BitBlt(hdcScreenCompat, 0, 0, width, height, hdcScreenSaveCompat, 0, 0, SRCCOPY) != FALSE;
+            if (!erased || !GdiFlush()) {
+                recovery::client.Serious(L"Cancellazione del disegno", ERROR_GEN_FAILURE);
+                resetToIdle();
+                break;
+            }
+            drawHistory.Clear();
+            canvasDirty = true;
+            g_HaveDrawn = g_Drawing;
+            if (g_Drawing) paintDrawingCursor();
+            InvalidateRect(hWnd, nullptr, FALSE);
             break;
+        }
 
         case VK_UP:
             SendMessage( hWnd, WM_MOUSEWHEEL, 
@@ -4152,141 +4158,30 @@ LRESULT APIENTRY MainWndProcImpl(
 
                 // Are we in pen mode on a tablet?
                 if (!ScalePenPosition(zoomLevel, &monInfo, boundRc, lParam)) break;
-                currentPt.x = LOWORD(lParam);
-                currentPt.y = HIWORD(lParam);
+                currentPt.x = GET_X_LPARAM(lParam);
+                currentPt.y = GET_Y_LPARAM(lParam);
 
-                if(g_DrawingShape) {
-
-                    SetROP2(hdcScreenCompat, R2_NOTXORPEN); 
-     
-                    // If a previous target rectangle exists, erase 
-                    // it by drawing another rectangle on top. 
-                    if( g_rcRectangle.top != g_rcRectangle.bottom ||
-                        g_rcRectangle.left != g_rcRectangle.right )
-                    {
-                        if( prevPenWidth != g_PenWidth )
-                        {
-                            auto penWidth = g_PenWidth;
-                            g_PenWidth = prevPenWidth;
-
-                            auto prevPen = CreatePen( PS_SOLID, g_PenWidth, g_PenColor & 0xFFFFFF );
-                            SelectObject( hdcScreenCompat, prevPen );
-
-                            DrawShape( g_DrawingShape, hdcScreenCompat, &g_rcRectangle );
-
-                            g_PenWidth = penWidth;
-                            SelectObject( hdcScreenCompat, hDrawingPen );
-                            DeleteObject( prevPen );
+                if (g_Tracing) {
+                    removeStrokeOverlay();
+                    if (g_DrawingShape) {
+                        g_rcRectangle = DrawShapeRect(g_DrawingShape, g_RectangleAnchor, currentPt);
+                        if (currentPt.x != g_RectangleAnchor.x || currentPt.y != g_RectangleAnchor.y) {
+                            SetROP2(hdcScreenCompat, R2_NOTXORPEN);
+                            DrawShape(g_DrawingShape, hdcScreenCompat, &g_rcRectangle);
+                            SetROP2(hdcScreenCompat, R2_COPYPEN);
+                            shapePreview = true;
                         }
-                        else
-                        {
-                            DrawShape( g_DrawingShape, hdcScreenCompat, &g_rcRectangle );
-                        }
-                    }
-
-                    // Save the coordinates of the target rectangle. 
-                    // Avoid invalid rectangles by ensuring that the
-                    // value of the left coordinate is greater than 
-                    // that of the right, and that the value of the 
-                    // bottom coordinate is greater than that of 
-                    // the top. 	 
-                    if( g_DrawingShape == DRAW_LINE ||
-                        g_DrawingShape == DRAW_ARROW ) {
-
-                        g_rcRectangle.right = static_cast<LONG>(LOWORD(lParam));
-                        g_rcRectangle.bottom = static_cast<LONG>(HIWORD(lParam));
-
                     } else {
-
-                        if ((g_RectangleAnchor.x < currentPt.x) && 
-                                (g_RectangleAnchor.y > currentPt.y)) {
-
-                            SetRect(&g_rcRectangle, g_RectangleAnchor.x, currentPt.y, 
-                                currentPt.x, g_RectangleAnchor.y); 
-
-                        } else if ((g_RectangleAnchor.x > currentPt.x) && 
-                                (g_RectangleAnchor.y > currentPt.y )) {
-
-                            SetRect(&g_rcRectangle, currentPt.x, 
-                                currentPt.y, g_RectangleAnchor.x,g_RectangleAnchor.y); 
-
-                        } else if ((g_RectangleAnchor.x > currentPt.x) && 
-                                (g_RectangleAnchor.y < currentPt.y )) {
-
-                            SetRect(&g_rcRectangle, currentPt.x, g_RectangleAnchor.y, 
-                                g_RectangleAnchor.x, currentPt.y ); 
-                        } else {
-
-                            SetRect(&g_rcRectangle, g_RectangleAnchor.x, g_RectangleAnchor.y, 
-                                currentPt.x, currentPt.y ); 
+                        if (!applyStrokeSegment(prevPt, currentPt)) {
+                            cancelDrawingStroke();
+                            return FALSE;
+                        }
+                        if ((g_PenColor & 0xFFFFFF) == COLOR_BLUR) {
+                            SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, currentPt);
+                            DrawCursor(hdcScreenCompat, currentPt, zoomLevel, width, height);
+                            strokeCursor = true;
                         }
                     }
-
-                    if (g_rcRectangle.left != g_rcRectangle.right ||
-                        g_rcRectangle.top != g_rcRectangle.bottom) {
-
-                        // Draw the new target rectangle. 
-                        DrawShape(g_DrawingShape, hdcScreenCompat, &g_rcRectangle);
-                        OutputDebug(L"SHAPE: (%d, %d) - (%d, %d)\n", g_rcRectangle.left, g_rcRectangle.top, 
-                            g_rcRectangle.right, g_rcRectangle.bottom);
-                    }
-
-                    prevPenWidth = g_PenWidth;
-                    SetROP2( hdcScreenCompat, R2_NOP );
-                }
-                else if (g_Tracing) {
-
-                    OutputDebug(L"Mousemove: Tracing\n");
-
-                    g_HaveDrawn = TRUE;
-                    Gdiplus::Graphics	dstGraphics(hdcScreenCompat);
-                    if( ( GetWindowLong( g_hWndMain, GWL_EXSTYLE ) & WS_EX_LAYERED ) == 0 )
-                    {
-                        dstGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                    }
-                    Gdiplus::Color	color = ColorFromColorRef(g_PenColor);
-                    Gdiplus::Pen pen(color, static_cast<Gdiplus::REAL>(g_PenWidth));
-                    pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
-
-                    // If highlighting, use a double layer approach
-                    OutputDebug(L"PenColor: %x\n", g_PenColor);
-                    OutputDebug(L"Blur color: %x\n", COLOR_BLUR);
-                    if( (g_PenColor & 0xFFFFFF) == COLOR_BLUR) {
-
-                        OutputDebug(L"BLUR\n");
-
-                        // Restore area where cursor was previously
-                        RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
-
-                        Gdiplus::Rect lineBounds = GetLineBounds(prevPt, currentPt, g_PenWidth);
-                        DrawMaskedLine(hdcScreenCompat, hdcScreenCompat, lineBounds, prevPt, currentPt, &pen, true);
-
-                        // Invalidate the updated rectangle
-                        InvalidateGdiplusRect( hWnd, lineBounds );
-
-                        // Save area that's going to be occupied by new cursor position
-                        SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, currentPt);
-
-                        // Draw new cursor
-                        DrawCursor(hdcScreenCompat, currentPt, zoomLevel, width, height);
-                    } 
-                    else if(PEN_COLOR_HIGHLIGHT(g_PenColor)) { 
-
-                        Gdiplus::Rect lineBounds = GetLineBounds(prevPt, currentPt, g_PenWidth);
-                        P_DRAW_UNDO oldestUndo = GetOldestUndo(drawUndoList);
-                        DrawMaskedLine(hdcScreenCompat, oldestUndo ? oldestUndo->hDc : hdcScreenSaveCompat,
-                                       lineBounds, prevPt, currentPt, &pen, false);
-
-                        // Invalidate the updated rectangle
-                        InvalidateGdiplusRect(hWnd, lineBounds);
-                    }
-                    else {
-
-                        // Normal tracing
-                        dstGraphics.DrawLine(&pen, static_cast<INT>(prevPt.x), static_cast<INT>(prevPt.y),
-                                static_cast<INT>(currentPt.x), static_cast<INT>(currentPt.y));
-                    }
-
                 } else {
 
                     OutputDebug(L"Mousemove: Moving cursor\n");
@@ -4318,9 +4213,7 @@ LRESULT APIENTRY MainWndProcImpl(
                     if (!g_PenDown && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
 
                         OutputDebug(L"LIVE_DRAW missed mouse up. Sending synthetic.\n");
-                        const bool completedStroke = g_Tracing != FALSE;
                         SendMessage(hWnd, WM_LBUTTONUP, wParam, lParam);
-                        canvasChangedThisDispatch |= completedStroke;
                     }
                 }
 
@@ -4342,54 +4235,37 @@ LRESULT APIENTRY MainWndProcImpl(
     
     case WM_LBUTTONDOWN:
         if(g_ZoomIndicator.Visible())g_ZoomIndicator.Hide(true);
-        if (drawingSuspended && g_Zoomed && zoomTelescopeTarget == zoomLevel) {
-            int left{}, top{};
-            GetZoomedTopLeftCoordinates(zoomLevel, &cursorPos, &left, width, &top, height);
-            const POINT point{left + static_cast<LONG>(GET_X_LPARAM(lParam) / zoomLevel),
-                              top + static_cast<LONG>(GET_Y_LPARAM(lParam) / zoomLevel)};
-            endSuspension(true);
-            SetCursorPos(monInfo.rcMonitor.left + point.x, monInfo.rcMonitor.top + point.y);
-            const LPARAM position = MAKELPARAM(point.x, point.y);
-            // Restore the previous drawing pointer without an extra undo entry, then start this stroke.
-            SendMessage(hWnd, WM_LBUTTONDOWN, static_cast<WPARAM>(-1), position);
-            SendMessage(hWnd, WM_MOUSEMOVE, 0, position);
-            return SendMessage(hWnd, WM_LBUTTONDOWN, wParam, position);
-        }
-        g_StraightDirection = 0;
-
         if( g_Zoomed && zoomTelescopeTarget == zoomLevel ) {
-
-            OutputDebug(L"LBUTTONDOWN: drawing\n");
-
-            if (!ScalePenPosition(zoomLevel, &monInfo, boundRc, lParam)) return FALSE;
-            // Save current bitmap to undo history
-            if( g_HaveDrawn ) {
-
-                RestoreCursorArea( hdcScreenCompat, hdcScreenCursorCompat, prevPt );
+            if (g_Tracing || !ScalePenPosition(zoomLevel, &monInfo, boundRc, lParam)) return FALSE;
+            if (drawingSuspended) {
+                POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                if (!g_PenDown) {
+                    int left{}, top{};
+                    GetZoomedTopLeftCoordinates(zoomLevel, &cursorPos, &left, width, &top, height);
+                    point = {left + static_cast<LONG>(point.x/zoomLevel), top + static_cast<LONG>(point.y/zoomLevel)};
+                }
+                endSuspension(true);
+                SetCursorPos(monInfo.rcMonitor.left + point.x, monInfo.rcMonitor.top + point.y);
+                lParam = MAKELPARAM(point.x,point.y);
+                prevPt = point;
+                g_Drawing = g_HaveDrawn = TRUE;
+                EnableDisableStickyKeys(FALSE);
+                boundRc = BoundMouse(zoomLevel, &monInfo, width, height, &cursorPos);
+                SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, point);
+            } else if (g_HaveDrawn) {
+                RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
             }
-            
-            // don't push undo if we sent this to ourselves for a pen resize
-            if( wParam != -1 ) {
-                
-                if (!PushDrawUndo(hdcScreenCompat, &drawUndoList, width, height)) {
-                    if (g_Drawing) DrawCursor(hdcScreenCompat, prevPt, zoomLevel, width, height);
+            if (wParam == static_cast<WPARAM>(-1)) wParam = 0;
+            if (g_Drawing) {
+                if (!drawHistory.Begin(hdcScreenCompat, width, height)) {
+                    DrawCursor(hdcScreenCompat, prevPt, zoomLevel, width, height);
                     return FALSE;
                 }
-
-            } else {
-
-                wParam = 0;
-            }
-
-            if( g_Drawing ) {
 
                 // is the user drawing a rectangle?
                 if( wParam & MK_CONTROL ||
                     wParam & MK_SHIFT ||
                     GetKeyState( VK_TAB ) < 0 ) {
-
-                    // Restore area where cursor was previously
-                    RestoreCursorArea( hdcScreenCompat, hdcScreenCursorCompat, prevPt );
 
                     if( wParam & MK_SHIFT && wParam & MK_CONTROL )
                         g_DrawingShape = DRAW_ARROW;
@@ -4399,29 +4275,15 @@ LRESULT APIENTRY MainWndProcImpl(
                         g_DrawingShape = DRAW_LINE;
                     else
                         g_DrawingShape = DRAW_ELLIPSE;
-                    g_RectangleAnchor.x = LOWORD(lParam);
-                    g_RectangleAnchor.y = HIWORD(lParam);
-                    SetRect(&g_rcRectangle, g_RectangleAnchor.x, g_RectangleAnchor.y, 
-                            g_RectangleAnchor.x, g_RectangleAnchor.y); 
-
-                } else {
-
-                    Gdiplus::Graphics	dstGraphics(hdcScreenCompat);
-                    if( ( GetWindowLong( g_hWndMain, GWL_EXSTYLE ) & WS_EX_LAYERED ) == 0 )
-                    {
-                        dstGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                    }
-                    Gdiplus::Color	color = ColorFromColorRef(g_PenColor);
-                    Gdiplus::Pen pen(color, static_cast<Gdiplus::REAL>(g_PenWidth));
-                    Gdiplus::GraphicsPath path;
-                    pen.SetLineJoin(Gdiplus::LineJoinRound);
-                    path.AddLine(static_cast<INT>(prevPt.x), prevPt.y, prevPt.x, prevPt.y);
-                    dstGraphics.DrawPath(&pen, &path);
+                    g_RectangleAnchor.x = GET_X_LPARAM(lParam);
+                    g_RectangleAnchor.y = GET_Y_LPARAM(lParam);
+                    SetRect(&g_rcRectangle, g_RectangleAnchor.x, g_RectangleAnchor.y,
+                            g_RectangleAnchor.x, g_RectangleAnchor.y);
                 }
                 g_Tracing = TRUE;
                 SetROP2( hdcScreenCompat, R2_COPYPEN );
-                prevPt.x = LOWORD(lParam); 
-                prevPt.y = HIWORD(lParam); 
+                prevPt.x = GET_X_LPARAM(lParam);
+                prevPt.y = GET_Y_LPARAM(lParam);
                 g_HaveDrawn = TRUE;
         
             } else {
@@ -4479,7 +4341,7 @@ LRESULT APIENTRY MainWndProcImpl(
                 {
                     forcePenResize = FALSE;
 
-                    ResizePen( hWnd, hdcScreenCompat, hdcScreenCursorCompat, prevPt, g_Tracing,
+                    ResizePen( hWnd, hdcScreenCompat, hdcScreenCursorCompat, hDrawingPen, prevPt, g_Tracing,
                         &g_Drawing, g_LiveZoomLevel, FALSE, min( static_cast<int>(g_LiveZoomLevel * g_RootPenWidth),
                         static_cast<int>(g_LiveZoomLevel * MAX_PEN_WIDTH) ) );
                     OutputDebug( L"LIVEZOOM_DRAW: zoomLevel: %d rootPenWidth: %d penWidth: %d\n",
@@ -4489,7 +4351,7 @@ LRESULT APIENTRY MainWndProcImpl(
                 {
                     forcePenResize = FALSE;
                     // Scale pen down to root for regular drawing mode
-                    ResizePen( hWnd, hdcScreenCompat, hdcScreenCursorCompat, prevPt, g_Tracing,
+                    ResizePen( hWnd, hdcScreenCompat, hdcScreenCursorCompat, hDrawingPen, prevPt, g_Tracing,
                         &g_Drawing, g_LiveZoomLevel, FALSE, g_RootPenWidth );
                 }
                 g_Drawing = TRUE;
@@ -4505,96 +4367,10 @@ LRESULT APIENTRY MainWndProcImpl(
         return FALSE;
 
     case WM_LBUTTONUP:
-        if (g_Zoomed && g_Tracing) canvasDirty = true;
-        OutputDebug(L"LBUTTONUP: zoomed: %d drawing: %d tracing: %d\n", 
-            g_Zoomed, g_Drawing, g_Tracing);
-
-        if( g_Zoomed && g_Drawing && g_Tracing ) {
-
-            // Are we in pen mode on a tablet?
-            if (!ScalePenPosition(zoomLevel, &monInfo, boundRc, lParam)) break;
-            OutputDebug(L"LBUTTONUP: %d, %d\n", LOWORD(lParam), HIWORD(lParam));
-
-            POINT adjustPos;
-            adjustPos.x = LOWORD(lParam);
-            adjustPos.y = HIWORD(lParam);
-            if( g_StraightDirection == -1 ) {
-
-                adjustPos.x = prevPt.x;
-            
-            } else {
-
-                adjustPos.y = prevPt.y;
-            }
-            lParam = MAKELPARAM( adjustPos.x, adjustPos.y );					
-
-            if( !g_DrawingShape ) {
-
-                Gdiplus::Graphics	dstGraphics(hdcScreenCompat);
-                if( ( GetWindowLong( g_hWndMain, GWL_EXSTYLE ) & WS_EX_LAYERED ) == 0 )
-                {
-                    dstGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                }
-                Gdiplus::Color	color = ColorFromColorRef(g_PenColor);
-                Gdiplus::Pen pen(color, static_cast<Gdiplus::REAL>(g_PenWidth));
-                Gdiplus::GraphicsPath path;
-                pen.SetLineJoin(Gdiplus::LineJoinRound);
-                path.AddLine(prevPt.x, prevPt.y, LOWORD(lParam), HIWORD(lParam));
-                dstGraphics.DrawPath(&pen, &path);
-
-                prevPt.x = LOWORD( lParam );
-                prevPt.y = HIWORD( lParam );
-
-                if ((g_PenColor & 0xFFFFFF) == COLOR_BLUR) {
-
-                    RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
-                }
-                SaveCursorArea( hdcScreenCursorCompat, hdcScreenCompat, prevPt );
-                DrawCursor( hdcScreenCompat, prevPt, zoomLevel, width, height );
-            
-            } else if (g_rcRectangle.top != g_rcRectangle.bottom ||
-                        g_rcRectangle.left != g_rcRectangle.right ) {
-
-                // erase previous
-                SetROP2(hdcScreenCompat, R2_NOTXORPEN); 
-                DrawShape( g_DrawingShape, hdcScreenCompat, &g_rcRectangle );
-
-                // Draw the final shape
-                HBRUSH hBrush = static_cast<HBRUSH>(GetStockObject( NULL_BRUSH ));
-                HBRUSH oldHbrush = static_cast<HBRUSH>(SelectObject( hdcScreenCompat, hBrush ));
-                SetROP2( hdcScreenCompat, R2_COPYPEN );
-
-                // smooth line
-                if( g_SnapToGrid ) {
-
-                    if( g_DrawingShape == DRAW_LINE ||
-                        g_DrawingShape == DRAW_ARROW ) {
-
-                        if( abs(g_rcRectangle.bottom - g_rcRectangle.top) <
-                            abs(g_rcRectangle.right - g_rcRectangle.left)/10 ) {
-
-                            g_rcRectangle.bottom = g_rcRectangle.top-1;
-                        }
-                        if( abs(g_rcRectangle.right - g_rcRectangle.left) <
-                            abs(g_rcRectangle.bottom - g_rcRectangle.top)/10 ) {
-
-                            g_rcRectangle.right = g_rcRectangle.left-1;
-                        }
-                    }
-                }
-                // Draw final one using Gdi+
-                DrawShape( g_DrawingShape, hdcScreenCompat, &g_rcRectangle, true );
-
-                InvalidateRect( hWnd, NULL, FALSE );
-                SelectObject( hdcScreenCompat, oldHbrush );
-
-                prevPt.x = LOWORD( lParam );
-                prevPt.y = HIWORD( lParam );
-                SaveCursorArea( hdcScreenCursorCompat, hdcScreenCompat, prevPt );
-            }
-            g_Tracing = FALSE;
-            g_DrawingShape = FALSE;
-            OutputDebug( L"LBUTTONUP:" );
+        if (g_Zoomed && g_Drawing && g_Tracing) {
+            if (!ScalePenPosition(zoomLevel, &monInfo, boundRc, lParam)) return FALSE;
+            const POINT end{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            return finishDrawingStroke(end);
         }
         return TRUE;
 
@@ -4689,8 +4465,7 @@ LRESULT APIENTRY MainWndProcImpl(
                 }
             } else {
                 // Commit a stroke/shape in progress before removing the temporary coloured pointer.
-                if (g_Tracing)
-                    SendMessage(hWnd, WM_LBUTTONUP, 0, MAKELPARAM(prevPt.x, prevPt.y));
+                if (g_Tracing && !finishDrawingStroke(prevPt)) break;
                 RestoreCursorArea(hdcScreenCompat, hdcScreenCursorCompat, prevPt);
                 InvalidateRect(hWnd, nullptr, FALSE);
                 UpdateWindow(hWnd);
@@ -5234,7 +5009,6 @@ LRESULT APIENTRY MainWndProcImpl(
                             rcTargetWindow.bottom - rcTargetWindow.top, 0 );
                     hTargetWindow = NULL;
                 }
-                DeleteDrawUndoList( &drawUndoList );
 
                 // Restore live zoom if we came from that mode
                 if( g_ZoomOnLiveZoom ) {
@@ -5287,7 +5061,6 @@ LRESULT APIENTRY MainWndProcImpl(
             // Transparent LiveDraw can miss a stationary mouse-up after capture is released.
             if (g_Drawing && g_Tracing && !g_PenDown && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
                 SendMessage(hWnd, WM_LBUTTONUP, 0, MAKELPARAM(prevPt.x, prevPt.y));
-                canvasChangedThisDispatch = true;
             }
             if (drawingSuspended) break;
             POINT mousePos{};

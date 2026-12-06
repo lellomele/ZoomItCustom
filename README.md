@@ -21,6 +21,8 @@ Extract the [portable ZIP](https://github.com/lellomele/ZoomItCustom/releases/la
 
 Change shortcuts in the tray options. In Draw, right-click to pause, left-click to resume or right-click again to exit. On the whiteboard, Esc ends Draw and clears its annotations.
 
+Ctrl+Z undoes one visible drawing action at a time, including a background fill. Empty clicks use no undo steps. Small annotations leave room for a longer history than large edits. Press E to clear the drawing and its undo history.
+
 ## Recovery and requirements
 
 After a graphics reset, LiveZoom tries to restore the zoom and position. A change in screen geometry can end a drawing. Only serious errors and crashes generate reports in `%LOCALAPPDATA%\ZoomItCustom\Logs` (fallback `%TEMP%\ZoomItCustom-Logs`).

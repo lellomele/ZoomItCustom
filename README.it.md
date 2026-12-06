@@ -21,6 +21,8 @@ Estrai lo [ZIP portatile](https://github.com/lellomele/ZoomItCustom/releases/lat
 
 Le scorciatoie sono configurabili dalle opzioni. In Draw, il clic destro sospende il disegno. Il clic sinistro riprende, un secondo clic destro termina. Sulla lavagna, Esc termina Draw e cancella le annotazioni.
 
+Ctrl+Z annulla un gesto visibile alla volta, compreso il riempimento dello sfondo. I clic a vuoto non occupano posti nella cronologia. Le annotazioni piccole lasciano spazio per più annullamenti. Premi E per cancellare il disegno e la sua cronologia.
+
 ## Recupero e requisiti
 
 Dopo un reset video, LiveZoom prova a ripristinare ingrandimento e posizione. Un cambiamento della geometria dello schermo può terminare il disegno. Solo crash ed errori gravi generano rapporti in `%LOCALAPPDATA%\ZoomItCustom\Logs` (percorso alternativo `%TEMP%\ZoomItCustom-Logs`).

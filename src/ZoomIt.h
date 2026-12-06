@@ -44,7 +44,6 @@ type_pEnableThemeDialogTexture    pEnableThemeDialogTexture;
 // of live zooming on Vista/ws2k8
 #define LIVEZOOM_WINDOW_TIMEOUT	2*3600*1000
 
-#define MAX_UNDO_HISTORY	32
 
 #define PEN_WIDTH			5
 #define MIN_PEN_WIDTH        2
@@ -68,12 +67,6 @@ type_pEnableThemeDialogTexture    pEnableThemeDialogTexture;
 #define WM_USER_LIVE_ZOOM_WHEEL (WM_USER+124)
 #define WM_USER_LIVE_ZOOM_WHEEL_ERROR (WM_USER+125)
 
-typedef struct _DRAW_UNDO {
-    HDC			hDc;
-    HBITMAP		hBitmap;
-    struct _DRAW_UNDO *Next;
-} DRAW_UNDO, *P_DRAW_UNDO;
-
 typedef struct {
     TCHAR		TabTitle[64];
     HWND		hPage;
@@ -96,7 +89,7 @@ typedef struct {
 #define SHALLOW_DESTROY 2
 #define LIVE_DRAW_ZOOM   3
 
-#define PEN_COLOR_HIGHLIGHT(Pencolor)	(Pencolor >> 24) != 0xFF
+#define PEN_COLOR_HIGHLIGHT(Pencolor)	(((Pencolor) >> 24) != 0xFF)
 
 
 typedef BOOL (__stdcall *type_pGetMonitorInfo)(
